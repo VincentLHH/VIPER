@@ -15,8 +15,10 @@ from scripts.evaluate_decontam_results import (
     summarize_metrics,
     summarize_positive_counts,
     audit_old_iei_ranks,
+    load_ird_causal_rows,
     load_iei_causal_rows,
     load_iei_sample_map,
+    reconstruct_ird_sample_map,
 )
 
 
@@ -237,3 +239,86 @@ def test_old_iei_rank_audit_reproduces_all_258_ranks():
 
     assert result["matched_ranks"] == 258
     assert result["total_ranks"] == 258
+
+
+def test_reconstruct_ird_sample_map_assigns_unique_case():
+    result = reconstruct_ird_sample_map(
+        sample_information=[
+            {
+                "sample_name": "sample_A",
+                "phenotype": "retinitis pigmentosa",
+                "cpras": {"CHR1-10-A-C"},
+            }
+        ],
+        case_information={
+            "1": {
+                "phenotype": "Retinitis pigmentosa",
+                "cpras": {"CHR1-10-A-C"},
+            }
+        },
+    )
+
+    assert result[0]["case"] == "1"
+    assert result[0]["matched_cpras"] == 1
+
+
+def test_reconstruct_ird_sample_map_rejects_missing_assignment():
+    with pytest.raises(ValueError, match="unassigned"):
+        reconstruct_ird_sample_map(
+            sample_information=[
+                {
+                    "sample_name": "sample_A",
+                    "phenotype": "cone dystrophy",
+                    "cpras": {"CHR1-10-A-C"},
+                }
+            ],
+            case_information={
+                "1": {
+                    "phenotype": "Retinitis pigmentosa",
+                    "cpras": {"CHR1-20-T-G"},
+                }
+            },
+        )
+
+
+def test_reconstruct_ird_sample_map_rejects_incomplete_causal_match():
+    with pytest.raises(ValueError, match="does not contain all target CPRAs"):
+        reconstruct_ird_sample_map(
+            sample_information=[
+                {
+                    "sample_name": "sample_A",
+                    "phenotype": "retinitis pigmentosa",
+                    "cpras": {"CHR1-10-A-C"},
+                }
+            ],
+            case_information={
+                "1": {
+                    "phenotype": "Retinitis pigmentosa",
+                    "cpras": {"CHR1-10-A-C", "CHR1-20-T-G"},
+                }
+            },
+        )
+
+
+def test_load_ird_causal_rows_reads_summary_header(tmp_path):
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Sheet1"
+    sheet.append(["group"])
+    sheet.append(["case_ID", "Phenotype", "Gene", "cpra"])
+    sheet.append([1, "Retinitis pigmentosa", "ABCA4", "chr1-10-A-C"])
+    path = tmp_path / "summary.xlsx"
+    workbook.save(path)
+
+    rows = load_ird_causal_rows(path)
+
+    assert rows == [
+        {
+            "case": "1",
+            "cpra": "chr1-10-A-C",
+            "gene": "ABCA4",
+            "phenotype": "Retinitis pigmentosa",
+        }
+    ]

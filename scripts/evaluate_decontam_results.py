@@ -6,10 +6,12 @@ from __future__ import annotations
 import ast
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
 
 # IEI consequences are normalized to lowercase simplified categories.
@@ -143,6 +145,87 @@ def load_iei_sample_map(
     if len(mapping) != len(frame):
         raise ValueError("duplicate sample name in IEI sample map")
     return mapping
+
+
+def load_ird_causal_rows(summary_path: Path) -> list[dict[str, object]]:
+    """Read causal-variant rows from the IRD summary workbook."""
+    frame = pd.read_excel(summary_path, sheet_name="Sheet1", header=1)
+    return [
+        {
+            "case": str(int(row.case_ID)),
+            "cpra": str(row.cpra),
+            "gene": str(row.Gene),
+            "phenotype": str(row.Phenotype),
+        }
+        for row in frame.itertuples(index=False)
+    ]
+
+
+def _normalize_phenotype(value: object) -> str:
+    text = " ".join(str(value or "").strip().lower().split())
+    return re.sub(r"^inherited retinal disease,\s*", "", text)
+
+
+def reconstruct_ird_sample_map(
+    sample_information: list[dict[str, object]],
+    case_information: dict[str, dict[str, object]],
+) -> list[dict[str, object]]:
+    """Recover a deterministic one-to-one IRD sample-to-case mapping."""
+    samples = [str(row["sample_name"]) for row in sample_information]
+    cases = sorted(case_information, key=int)
+    if len(samples) != len(cases):
+        raise ValueError("IRD sample and case counts differ")
+
+    scores = np.full((len(samples), len(cases)), -1, dtype=int)
+    for sample_index, sample in enumerate(sample_information):
+        sample_phenotype = _normalize_phenotype(sample["phenotype"])
+        sample_cpras = {
+            _normalize_identifier(value) for value in sample["cpras"]
+        }
+        for case_index, case in enumerate(cases):
+            case_phenotype = _normalize_phenotype(
+                case_information[case]["phenotype"]
+            )
+            phenotype_matches = bool(sample_phenotype) and (
+                case_phenotype == sample_phenotype
+                or case_phenotype.startswith(sample_phenotype + ",")
+                or case_phenotype.startswith(sample_phenotype + " ")
+            )
+            if phenotype_matches:
+                case_cpras = {
+                    _normalize_identifier(value)
+                    for value in case_information[case]["cpras"]
+                }
+                scores[sample_index, case_index] = len(
+                    sample_cpras & case_cpras
+                )
+
+    rows, columns = linear_sum_assignment(-scores)
+    result = []
+    for sample_index, case_index in zip(rows, columns):
+        score = int(scores[sample_index, case_index])
+        if score < 0:
+            raise ValueError(
+                f"unassigned IRD sample {samples[sample_index]}: "
+                "no phenotype-compatible case"
+            )
+        target = len(case_information[cases[case_index]]["cpras"])
+        if score != target:
+            raise ValueError(
+                f"IRD sample {samples[sample_index]} does not contain all "
+                f"target CPRAs for case {cases[case_index]}: {score}/{target}"
+            )
+        result.append(
+            {
+                "sample_name": samples[sample_index],
+                "case": cases[case_index],
+                "matched_cpras": score,
+                "target_cpras": target,
+            }
+        )
+    if len({row["case"] for row in result}) != len(cases):
+        raise ValueError("IRD mapping is not one-to-one")
+    return result
 
 
 def extract_inference_record(
