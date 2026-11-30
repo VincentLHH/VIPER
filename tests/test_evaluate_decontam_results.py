@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from pathlib import Path
 
 from scripts.evaluate_decontam_results import (
     DEFAULT_TOPK,
@@ -13,6 +14,9 @@ from scripts.evaluate_decontam_results import (
     should_drop_consequence,
     summarize_metrics,
     summarize_positive_counts,
+    audit_old_iei_ranks,
+    load_iei_causal_rows,
+    load_iei_sample_map,
 )
 
 
@@ -182,3 +186,54 @@ def test_summarize_positive_counts_reports_distribution():
         "maximum": 4,
         "zero_patients": 1,
     }
+
+
+def test_load_iei_sample_map_rejects_duplicate_case_mapping(tmp_path):
+    mapping = tmp_path / "map.csv"
+    mapping.write_text(
+        "CASE_ID,CASE_NUM_ID\nSAMPLE_A,1\nSAMPLE_B,1\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="duplicate case"):
+        load_iei_sample_map(
+            mapping,
+            [{"case": "1"}, {"case": "2"}],
+        )
+
+
+def test_load_iei_causal_rows_reads_s2_header_rows(tmp_path):
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "S2"
+    sheet.append(["title"])
+    sheet.append(["note"])
+    sheet.append(["group", None, None])
+    sheet.append(["case_ID", "cpra", "Gene"])
+    sheet.append([7, "chr1-10-A-C", "GENE"])
+    path = tmp_path / "s2.xlsx"
+    workbook.save(path)
+
+    rows = load_iei_causal_rows(path)
+
+    assert rows == [{"case": "7", "cpra": "chr1-10-A-C", "gene": "GENE"}]
+
+
+def test_old_iei_rank_audit_reproduces_all_258_ranks():
+    code_root = Path(__file__).resolve().parents[1]
+    viper_root = next(
+        parent
+        for parent in (code_root, *code_root.parents)
+        if (parent / "data").is_dir() and (parent / "revision").is_dir()
+    )
+
+    result = audit_old_iei_ranks(
+        code_root / "Eval" / "example_metadata.xlsx",
+        viper_root / "revision" / "1027" /
+        "Supplementary Tables-20261023.xlsx",
+    )
+
+    assert result["matched_ranks"] == 258
+    assert result["total_ranks"] == 258

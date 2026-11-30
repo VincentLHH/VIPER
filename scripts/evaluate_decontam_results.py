@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import ast
+import json
 import math
+from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 
 # IEI consequences are normalized to lowercase simplified categories.
@@ -96,6 +99,75 @@ def rank_sample_records(
     for rank, record in enumerate(retained, start=1):
         record["ordinary_rank"] = rank
     return retained
+
+
+def _normalize_identifier(value: object) -> str:
+    return "".join(str(value or "").split()).upper()
+
+
+def load_iei_causal_rows(s2_path: Path) -> list[dict[str, object]]:
+    """Read causal-variant rows from the IEI S2 table."""
+    frame = pd.read_excel(
+        s2_path,
+        sheet_name="S2",
+        header=3,
+        usecols="A:C",
+    )
+    frame.columns = ["case", "cpra", "gene"]
+    return [
+        {
+            "case": str(int(row.case)),
+            "cpra": str(row.cpra),
+            "gene": str(row.gene),
+        }
+        for row in frame.itertuples(index=False)
+    ]
+
+
+def load_iei_sample_map(
+    path: Path,
+    causal_rows: list[dict[str, object]],
+) -> dict[str, str]:
+    """Load and validate the IEI inference-sample-to-case map."""
+    frame = pd.read_csv(path, encoding="utf-8-sig")
+    mapping = {
+        str(row.CASE_ID): str(int(row.CASE_NUM_ID))
+        for row in frame.itertuples(index=False)
+    }
+    cases = {str(row["case"]) for row in causal_rows}
+    mapped_cases = list(mapping.values())
+    if len(mapped_cases) != len(set(mapped_cases)):
+        raise ValueError("duplicate case assignment in IEI sample map")
+    if set(mapped_cases) != cases:
+        raise ValueError("IEI sample map does not cover exactly the S2 cases")
+    if len(mapping) != len(frame):
+        raise ValueError("duplicate sample name in IEI sample map")
+    return mapping
+
+
+def extract_inference_record(
+    record: dict[str, object],
+    dataset: str,
+) -> dict[str, object]:
+    """Extract evaluation fields from one inference JSONL record."""
+    labels = ast.literal_eval(str(record["labels"]))
+    annotation = (
+        json.loads(str(labels["anno"]))
+        if isinstance(labels.get("anno"), str)
+        else labels.get("anno", {})
+    )
+    consequence = (
+        annotation.get("functional consequences", "")
+        if dataset == "IEI"
+        else labels.get("functional consequences", "")
+    )
+    return {
+        "cpra": _normalize_identifier(labels.get("cpra", "")),
+        "gene": str(labels.get("gene symbol", "")).strip().upper(),
+        "response": str(record.get("response", "")).strip().lower(),
+        "prop": list(record.get("prop") or [float("nan")]),
+        "functional_consequence": consequence,
+    }
 
 
 def compute_adjusted_ranks(
@@ -239,4 +311,65 @@ def summarize_positive_counts(values: list[int]) -> dict[str, float]:
         "minimum": float(array.min()),
         "maximum": float(array.max()),
         "zero_patients": int((array == 0).sum()),
+    }
+
+
+def audit_old_iei_ranks(
+    metadata_path: Path,
+    s2_path: Path,
+) -> dict[str, object]:
+    """Recompute old IEI ranks and compare them with the published S2 ranks."""
+    metadata = pd.read_excel(metadata_path, sheet_name="result_1")
+    records_by_case: dict[str, list[dict[str, object]]] = {}
+    for row in metadata.itertuples(index=False):
+        case = str(int(row._0))
+        response = str(row.predict).strip().lower()
+        adjusted = float(row.AdjustedScore)
+        cumulative_probability = (
+            adjusted if response == "positive" else 1.0 - adjusted
+        )
+        records_by_case.setdefault(case, []).append(
+            {
+                "cpra": _normalize_identifier(row.cpra),
+                "response": response,
+                "prop": [cumulative_probability],
+                "functional_consequence": getattr(
+                    row, "_10", ""
+                ),
+            }
+        )
+
+    ranked_records_by_case = {
+        case: rank_sample_records(records, IEI_EXCLUDED_CONSEQUENCES)
+        for case, records in records_by_case.items()
+    }
+
+    s2_frame = pd.read_excel(s2_path, sheet_name="S2", header=3)
+    causal_rows = [
+        {
+            "case": str(int(row.iloc[0])),
+            "cpra": _normalize_identifier(row.iloc[1]),
+            "gene": str(row.iloc[2]),
+            "published_rank": float(row.iloc[17]),
+        }
+        for _, row in s2_frame.iterrows()
+    ]
+    recomputed = compute_adjusted_ranks(
+        causal_rows,
+        ranked_records_by_case,
+    )
+    mismatches = [
+        {
+            "case": row["case"],
+            "cpra": row["cpra"],
+            "recomputed": row["adjusted_rank"],
+            "published": row["published_rank"],
+        }
+        for row in recomputed
+        if float(row["adjusted_rank"]) != float(row["published_rank"])
+    ]
+    return {
+        "matched_ranks": len(recomputed) - len(mismatches),
+        "total_ranks": len(recomputed),
+        "mismatches": mismatches,
     }
