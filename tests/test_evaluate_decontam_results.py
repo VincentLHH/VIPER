@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pytest
 from pathlib import Path
@@ -7,13 +8,19 @@ from scripts.evaluate_decontam_results import (
     IEI_EXCLUDED_CONSEQUENCES,
     IRD_EXCLUDED_CONSEQUENCES,
     adjusted_score,
+    attach_iei_overlap,
+    attach_ird_overlap,
+    bootstrap_metric_intervals,
     build_patient_bootstrap_indices,
     compute_adjusted_ranks,
+    evaluate_cohort,
+    extract_ird_sample_information,
     parse_consequence_terms,
     rank_sample_records,
     should_drop_consequence,
     summarize_metrics,
     summarize_positive_counts,
+    write_evaluation_outputs,
     audit_old_iei_ranks,
     load_ird_causal_rows,
     load_iei_causal_rows,
@@ -320,5 +327,303 @@ def test_load_ird_causal_rows_reads_summary_header(tmp_path):
             "cpra": "chr1-10-A-C",
             "gene": "ABCA4",
             "phenotype": "Retinitis pigmentosa",
+        }
+    ]
+
+
+def test_write_evaluation_outputs_creates_all_schemas(tmp_path):
+    rows = [
+        {
+            "dataset": "IEI",
+            "subset": "full",
+            "case": "1",
+            "cpra": "chr1-10-A-C",
+            "gene": "GENE",
+            "response": "positive",
+            "ordinary_rank": 1,
+            "adjusted_rank": 1,
+            "overlap": False,
+        }
+    ]
+    metrics = [
+        {
+            "dataset": "IEI",
+            "subset": "full",
+            "metric": "top10",
+            "variant_hits": 1,
+            "variant_total": 1,
+            "patient_any_hits": 1,
+            "patient_all_hits": 1,
+            "patient_total": 1,
+        }
+    ]
+
+    write_evaluation_outputs(
+        output_dir=tmp_path,
+        summary={"valid": True},
+        metrics=metrics,
+        per_variant_rows=rows,
+        sample_map=[
+            {"dataset": "IEI", "sample_name": "S1", "case": "1"}
+        ],
+        filter_counts=[
+            {
+                "dataset": "IEI",
+                "consequence": "Intron",
+                "drop": True,
+                "count": 1,
+            }
+        ],
+        run_metadata={"seed": 42},
+    )
+
+    expected = {
+        "summary.json",
+        "metrics.tsv",
+        "per_variant.tsv",
+        "sample_case_mapping.tsv",
+        "consequence_filter_counts.tsv",
+        "run_metadata.json",
+    }
+    assert expected == {path.name for path in tmp_path.iterdir()}
+    assert json.loads((tmp_path / "summary.json").read_text())["valid"] is True
+
+
+def test_bootstrap_metric_intervals_returns_bounded_patient_cluster_ci():
+    rows = [
+        {"case": "1", "response": "positive", "adjusted_rank": 1},
+        {"case": "2", "response": "negative", "adjusted_rank": 20},
+    ]
+
+    intervals = bootstrap_metric_intervals(
+        rows,
+        {
+            "metric": "top10",
+            "variant_hits": 1,
+            "variant_total": 2,
+            "patient_any_hits": 1,
+            "patient_all_hits": 0,
+            "patient_total": 2,
+        },
+        n_resamples=100,
+        seed=42,
+    )
+
+    assert 0 <= intervals["variant_ci_low"] <= intervals["variant_ci_high"] <= 1
+    assert (
+        0
+        <= intervals["patient_any_ci_low"]
+        <= intervals["patient_any_ci_high"]
+        <= 1
+    )
+    assert (
+        0
+        <= intervals["patient_all_ci_low"]
+        <= intervals["patient_all_ci_high"]
+        <= 1
+    )
+
+
+def test_evaluate_cohort_filters_before_ranking_and_reports_subsets(tmp_path):
+    ranges = tmp_path / "ranges.csv"
+    ranges.write_text(
+        "sample_name,line_count\nsample_A,2\nsample_B,1\n",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results.jsonl"
+    records = [
+        (
+            "chr1-10-A-C",
+            "positive",
+            0.8,
+            "Missense",
+        ),
+        (
+            "chr1-20-T-G",
+            "positive",
+            0.9,
+            "Intron",
+        ),
+        (
+            "chr2-10-A-C",
+            "negative",
+            0.9,
+            "Synonymous",
+        ),
+    ]
+    with results.open("w", encoding="utf-8") as handle:
+        for cpra, response, probability, consequence in records:
+            labels = {
+                "cpra": cpra,
+                "gene symbol": "GENE",
+                "anno": json.dumps(
+                    {"functional consequences": consequence}
+                ),
+            }
+            handle.write(
+                json.dumps(
+                    {
+                        "labels": repr(labels),
+                        "response": response,
+                        "prop": [probability, -abs(1 - probability)],
+                        "messages": [],
+                    }
+                )
+                + "\n"
+            )
+
+    result = evaluate_cohort(
+        dataset="IEI",
+        causal_rows=[
+            {"case": "1", "cpra": "chr1-10-A-C", "overlap": False},
+            {"case": "2", "cpra": "chr2-10-A-C", "overlap": True},
+        ],
+        sample_to_case={"sample_A": "1", "sample_B": "2"},
+        ranges_path=ranges,
+        results_path=results,
+        excluded_consequences=IEI_EXCLUDED_CONSEQUENCES,
+        topk=(1, 10),
+        n_resamples=20,
+        seed=42,
+    )
+
+    assert result["positive_call_summary"]["total"] == 1
+    assert result["positive_calls_by_case"] == {"1": 1, "2": 0}
+    top1 = next(row for row in result["metrics"] if row["metric"] == "top1"
+                and row["subset"] == "full")
+    assert top1["variant_hits"] == 2
+
+
+def test_attach_iei_overlap_matches_cpra_and_gene_hgvsc(tmp_path):
+    training = tmp_path / "training.jsonl"
+    training.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "content": (
+                            "The basic information of variant chr1-10-A-C "
+                            "is as follows:\n"
+                            "Gene symbol: GENE_A\n"
+                            "Transcript: NM_TEST\n"
+                            "DNA change: c.10A>C\n"
+                            "Protein change: p.Lys4Thr"
+                        )
+                    }
+                ]
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "messages": [
+                    {
+                        "content": (
+                            "The basic information of variant chr9-99-C-T "
+                            "is as follows:\n"
+                            "Gene symbol: GENE_B\n"
+                            "Transcript: NM_TEST\n"
+                            "DNA change: c.20T>G\n"
+                            "Protein change: p.Val7Gly"
+                        )
+                    }
+                ]
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "metadata.xlsx"
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "result_1"
+    sheet.append(
+        ["Source.Name", "cpra", "gene symbol", "dna change", "protein change"]
+    )
+    sheet.append([1, "chr2-20-T-G", "GENE_B", "c.20T>G", "p.Val7Gly"])
+    workbook.save(metadata)
+
+    rows = attach_iei_overlap(
+        [
+            {"case": "1", "cpra": "chr1-10-A-C", "gene": "GENE_A"},
+            {"case": "1", "cpra": "chr2-20-T-G", "gene": "GENE_B"},
+            {"case": "1", "cpra": "chr3-30-G-A", "gene": "GENE_C"},
+        ],
+        training,
+        metadata,
+    )
+
+    assert [row["overlap"] for row in rows] == [True, True, False]
+
+
+def test_attach_ird_overlap_matches_gene_hgvsc(tmp_path):
+    training = tmp_path / "training.jsonl"
+    training.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "content": (
+                            "The basic information of variant chr9-99-C-T "
+                            "is as follows:\n"
+                            "Gene symbol: ABCA4\n"
+                            "Transcript: NM_TEST\n"
+                            "DNA change: c.10A>C\n"
+                            "Protein change: p.Lys4Thr"
+                        )
+                    }
+                ]
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mapping = tmp_path / "mapping.tsv"
+    mapping.write_text(
+        "case_id\tcpra\tgene\tsample_hgvsc_set\tmapped_hgvsc\t"
+        "mapping_status\n"
+        "1\tchr1-10-A-C\tABCA4\tc.10A>C\tc.10A>C\tunique\n"
+        "2\tchr1-20-T-G\tABCA4\tc.20T>G\tc.20T>G\tunique\n",
+        encoding="utf-8",
+    )
+
+    rows = attach_ird_overlap(
+        [
+            {"case": "1", "cpra": "chr1-10-A-C", "gene": "ABCA4"},
+            {"case": "2", "cpra": "chr1-20-T-G", "gene": "ABCA4"},
+        ],
+        training,
+        mapping,
+    )
+
+    assert [row["overlap"] for row in rows] == [True, False]
+
+
+def test_extract_ird_sample_information_collects_phenotype_and_cpras():
+    result = extract_ird_sample_information(
+        [
+            {
+                "sample_name": "sample_A",
+                "records": [
+                    {
+                        "cpra": "CHR1-10-A-C",
+                        "phenotype": "retinitis pigmentosa",
+                    },
+                    {
+                        "cpra": "CHR1-20-T-G",
+                        "phenotype": "retinitis pigmentosa",
+                    },
+                ],
+            }
+        ]
+    )
+
+    assert result == [
+        {
+            "sample_name": "sample_A",
+            "phenotype": "retinitis pigmentosa",
+            "cpras": {"CHR1-10-A-C", "CHR1-20-T-G"},
         }
     ]
