@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import ast
+import math
+
+import numpy as np
 
 
 # IEI consequences are normalized to lowercase simplified categories.
@@ -32,6 +35,8 @@ IRD_EXCLUDED_CONSEQUENCES = frozenset(
         "non_coding_transcript_variant",
     }
 )
+
+DEFAULT_TOPK = (1, 2, 3, 5, 10, 20, 35, 50, 80, 100, 200)
 
 
 def parse_consequence_terms(value: object) -> tuple[str, ...]:
@@ -91,3 +96,147 @@ def rank_sample_records(
     for rank, record in enumerate(retained, start=1):
         record["ordinary_rank"] = rank
     return retained
+
+
+def compute_adjusted_ranks(
+    causal_rows: list[dict[str, object]],
+    ranked_records_by_case: dict[str, list[dict[str, object]]],
+) -> list[dict[str, object]]:
+    """Attach best ordinary and adjusted causal-variant ranks."""
+    best_rank: dict[str, dict[str, int]] = {}
+    for case, records in ranked_records_by_case.items():
+        case_ranks: dict[str, int] = {}
+        for record in records:
+            cpra = str(record["cpra"])
+            rank = int(record["ordinary_rank"])
+            case_ranks[cpra] = min(case_ranks.get(cpra, rank), rank)
+        best_rank[case] = case_ranks
+
+    rows = []
+    for causal_row in causal_rows:
+        case = str(causal_row["case"])
+        cpra = str(causal_row["cpra"])
+        ordinary_rank = best_rank.get(case, {}).get(cpra, math.inf)
+        rows.append(
+            {
+                **causal_row,
+                "ordinary_rank": ordinary_rank,
+                "adjusted_rank": ordinary_rank,
+            }
+        )
+
+    rows_by_case: dict[str, list[dict[str, object]]] = {}
+    for row in rows:
+        rows_by_case.setdefault(str(row["case"]), []).append(row)
+
+    for patient_rows in rows_by_case.values():
+        ordinary = [
+            float(row["ordinary_rank"])
+            for row in patient_rows
+            if not math.isinf(float(row["ordinary_rank"]))
+        ]
+        for row in patient_rows:
+            own = float(row["ordinary_rank"])
+            if math.isinf(own):
+                continue
+            row["adjusted_rank"] = own - sum(other < own for other in ordinary)
+    return rows
+
+
+def summarize_metrics(
+    rows: list[dict[str, object]],
+    topk: tuple[int, ...] = DEFAULT_TOPK,
+) -> list[dict[str, object]]:
+    """Summarize positive calls and Top-k outcomes."""
+    rows_by_case: dict[str, list[dict[str, object]]] = {}
+    for row in rows:
+        rows_by_case.setdefault(str(row["case"]), []).append(row)
+    patient_count = len(rows_by_case)
+
+    metrics: list[dict[str, object]] = [
+        {
+            "metric": "positive_call",
+            "variant_hits": sum(
+                str(row["response"]).lower() == "positive" for row in rows
+            ),
+            "variant_total": len(rows),
+            "patient_any_hits": sum(
+                any(
+                    str(row["response"]).lower() == "positive"
+                    for row in patient_rows
+                )
+                for patient_rows in rows_by_case.values()
+            ),
+            "patient_all_hits": sum(
+                all(
+                    str(row["response"]).lower() == "positive"
+                    for row in patient_rows
+                )
+                for patient_rows in rows_by_case.values()
+            ),
+            "patient_total": patient_count,
+        }
+    ]
+
+    for k in topk:
+        metrics.append(
+            {
+                "metric": f"top{k}",
+                "variant_hits": sum(
+                    float(row["adjusted_rank"]) <= k for row in rows
+                ),
+                "variant_total": len(rows),
+                "patient_any_hits": sum(
+                    any(
+                        float(row["adjusted_rank"]) <= k
+                        for row in patient_rows
+                    )
+                    for patient_rows in rows_by_case.values()
+                ),
+                "patient_all_hits": sum(
+                    all(
+                        float(row["adjusted_rank"]) <= k
+                        for row in patient_rows
+                    )
+                    for patient_rows in rows_by_case.values()
+                ),
+                "patient_total": patient_count,
+            }
+        )
+    return metrics
+
+
+def build_patient_bootstrap_indices(
+    patient_ids: list[str],
+    n_resamples: int,
+    seed: int,
+) -> np.ndarray:
+    """Return reproducible patient-level bootstrap positions."""
+    if n_resamples < 1:
+        raise ValueError("n_resamples must be positive")
+    patients = sorted(set(patient_ids))
+    if not patients:
+        raise ValueError("at least one patient is required")
+    return np.random.default_rng(seed).integers(
+        0,
+        len(patients),
+        size=(n_resamples, len(patients)),
+    )
+
+
+def summarize_positive_counts(values: list[int]) -> dict[str, float]:
+    """Summarize the positive-call distribution across patients."""
+    if not values:
+        raise ValueError("at least one positive-call count is required")
+    array = np.asarray(values, dtype=float)
+    q1, q3 = np.percentile(array, [25, 75])
+    return {
+        "total": float(array.sum()),
+        "mean": float(array.mean()),
+        "median": float(np.median(array)),
+        "q1": float(q1),
+        "q3": float(q3),
+        "minimum": float(array.min()),
+        "maximum": float(array.max()),
+        "zero_patients": int((array == 0).sum()),
+    }
