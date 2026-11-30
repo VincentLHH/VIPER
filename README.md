@@ -88,6 +88,36 @@ swift infer \
 
 The predictions will be stored in the ./VIPER/infer_result/ folder. Each test variant includes the predicted pathogenicity label (positive/negative) and confidence score (0~1).
 
+## Reproducible Decontaminated Evaluation
+
+Generate the exact-variant-decontaminated training manifests:
+
+```bash
+PYTHONPATH=. python scripts/build_decontaminated_manifests.py \
+  --output-dir ../../data/decontam/20261126
+```
+
+Evaluate IEI and IRD decontaminated-model inference outputs:
+
+```bash
+PYTHONPATH=. python scripts/evaluate_decontam_results.py \
+  --output-dir ../../audit/decontam_evaluation_20261130
+```
+
+The evaluation script applies the dataset-specific consequence filters before
+ranking, reconstructs and persists the IRD sample-to-case map, audits the old
+IEI model against all 258 published S2 ranks, and writes:
+
+- `metrics.tsv`
+- `per_variant.tsv`
+- `sample_case_mapping.tsv`
+- `consequence_filter_counts.tsv`
+- `summary.json`
+- `run_metadata.json`
+
+`run_metadata.json` includes input hashes, seed, bootstrap settings, code
+revision, and non-standard-response warnings.
+
 ## Tests
 
 ```bash
