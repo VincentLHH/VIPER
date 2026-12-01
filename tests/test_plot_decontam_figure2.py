@@ -2,12 +2,17 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import matplotlib.pyplot as plt
 
 from scripts.plot_decontam_figure2 import (
+    MODEL_COLORS,
+    MODEL_ORDER,
     build_candidate_counts,
     build_iei_rank_table,
     build_ird_rank_table,
     build_subset_table,
+    configure_style,
+    plot_upset_panel,
     subset_rank_legacy_stats,
     subset_top10_patient_bootstrap,
 )
@@ -156,3 +161,26 @@ def test_patient_bootstrap_uses_shared_patient_draws():
 
     assert vipr["estimate"] == pytest.approx(143 / 156)
     assert 0 <= vipr["ci_low"] <= vipr["ci_high"] <= 1
+
+
+def test_style_contract_uses_white_background_and_editable_text():
+    configure_style()
+
+    assert plt.rcParams["figure.facecolor"] == "white"
+    assert plt.rcParams["axes.facecolor"] == "white"
+    assert plt.rcParams["pdf.fonttype"] == 42
+    assert plt.rcParams["svg.fonttype"] == "none"
+    assert list(MODEL_ORDER)[-1] == "PhenIX"
+    assert "VIPER-Decontam" in MODEL_COLORS
+
+
+def test_upset_panel_outputs_three_formats(tmp_path):
+    subsets = build_subset_table(S2)
+    prefix = tmp_path / "fig2e"
+
+    plot_upset_panel(subsets, prefix)
+
+    assert (tmp_path / "fig2e.pdf").exists()
+    assert (tmp_path / "fig2e.svg").exists()
+    assert (tmp_path / "fig2e.png").exists()
+    assert (tmp_path / "fig2e.source_data.csv").exists()

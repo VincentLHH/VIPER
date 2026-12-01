@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/viper-mpl")
 
 import numpy as np
 import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
@@ -32,6 +35,36 @@ def find_viper_root() -> Path:
 
 
 VIPER_ROOT = find_viper_root()
+
+MODEL_ORDER = (
+    "VIPER-Decontam",
+    "Base",
+    "GeneT",
+    "Xrare observed",
+    "Xrare rank-augmented",
+    "Exomiser",
+    "PHIVE",
+    "PhenIX",
+)
+
+MODEL_COLORS = {
+    "VIPER-Decontam": "#D55E00",
+    "Base": "#4D4D4D",
+    "GeneT": "#CC79A7",
+    "Xrare observed": "#E69F00",
+    "Xrare rank-augmented": "#F0E442",
+    "Exomiser": "#0072B2",
+    "PHIVE": "#009E73",
+    "PhenIX": "#56B4E9",
+}
+
+SUBSET_LABELS = {
+    "incomp_pen": "Incomplete penetrance",
+    "same_gene_het_pheno": "Same gene, heterogeneous phenotype",
+    "cvid_distinct_var": "CVID-like, distinct variants",
+    "same_var_het_pheno": "Same variant, heterogeneous phenotype",
+    "comp_het": "Compound heterozygote",
+}
 
 MODEL_COLUMNS_IEI = {
     "Base": 14,
@@ -344,3 +377,218 @@ def subset_top10_patient_bootstrap(
             }
         )
     return pd.DataFrame(records)
+
+
+def configure_style() -> None:
+    mpl.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": ["DejaVu Sans", "Arial", "sans-serif"],
+            "font.size": 7,
+            "axes.labelsize": 8,
+            "axes.titlesize": 8,
+            "xtick.labelsize": 7,
+            "ytick.labelsize": 7,
+            "legend.fontsize": 6,
+            "figure.facecolor": "white",
+            "axes.facecolor": "white",
+            "savefig.facecolor": "white",
+            "axes.spines.right": False,
+            "axes.spines.top": False,
+            "axes.linewidth": 0.8,
+            "pdf.fonttype": 42,
+            "svg.fonttype": "none",
+        }
+    )
+
+
+def _audit_alignment(
+    fig: plt.Figure,
+    output_prefix: Path,
+    *,
+    alignment_options: dict[str, object] | None = None,
+) -> None:
+    scripts_dir = Path(
+        os.environ.get(
+            "NATURE_FIGURE_SCRIPTS",
+            Path.home() / ".codex" / "skills" / "nature-figure" / "scripts",
+        )
+    )
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from audit_panel_alignment import require_matplotlib_panel_alignment
+
+    qa_dir = output_prefix.parent / "qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    require_matplotlib_panel_alignment(
+        fig,
+        json_out=qa_dir / f"{output_prefix.name}.alignment.json",
+        overlay_svg=qa_dir / f"{output_prefix.name}.alignment.svg",
+        tolerance_pt=1.5,
+        gutter_tolerance_pt=1.5,
+        strict=True,
+        **(alignment_options or {}),
+    )
+
+
+def export_panel(
+    fig: plt.Figure,
+    output_prefix: Path,
+    *,
+    multi_axis: bool,
+    alignment_options: dict[str, object] | None = None,
+) -> None:
+    output_prefix.parent.mkdir(parents=True, exist_ok=True)
+    if multi_axis:
+        _audit_alignment(
+            fig,
+            output_prefix,
+            alignment_options=alignment_options,
+        )
+    fig.savefig(output_prefix.with_suffix(".pdf"), bbox_inches="tight")
+    fig.savefig(output_prefix.with_suffix(".svg"), bbox_inches="tight")
+    fig.savefig(
+        output_prefix.with_suffix(".png"),
+        dpi=300,
+        bbox_inches="tight",
+    )
+    plt.close(fig)
+
+
+def plot_upset_panel(
+    subset_table: pd.DataFrame,
+    output_prefix: Path,
+) -> None:
+    configure_style()
+    flags = list(SUBSET_LABELS)
+    patients = (
+        subset_table.groupby("patient", as_index=False)[flags]
+        .any()
+        .copy()
+    )
+    combinations = (
+        patients.groupby(flags, dropna=False)
+        .size()
+        .reset_index(name="count")
+    )
+    combinations = combinations[combinations["count"] > 0].copy()
+    combinations["degree"] = combinations[flags].sum(axis=1)
+    combinations = combinations.sort_values(
+        ["degree", "count"],
+        ascending=[False, False],
+    ).reset_index(drop=True)
+
+    set_sizes = patients[flags].sum().sort_values(ascending=False)
+    set_order = set_sizes.index.tolist()
+    combinations = combinations.sort_values(
+        ["degree", "count"],
+        ascending=[False, False],
+    ).reset_index(drop=True)
+
+    fig = plt.figure(figsize=(170 / 25.4, 65 / 25.4))
+    grid = fig.add_gridspec(
+        2,
+        2,
+        width_ratios=[1.0, 6.2],
+        height_ratios=[2.2, 1.3],
+        wspace=0.04,
+        hspace=0.04,
+    )
+    ax_sets = fig.add_subplot(grid[:, 0])
+    ax_bars = fig.add_subplot(grid[0, 1])
+    ax_matrix = fig.add_subplot(grid[1, 1], sharex=ax_bars)
+    ax_sets.set_gid("sets")
+    ax_bars.set_gid("intersection-counts")
+    ax_matrix.set_gid("membership-matrix")
+
+    y_sets = np.arange(len(set_order))
+    ax_sets.barh(
+        y_sets,
+        [set_sizes[name] for name in set_order],
+        color="#4D4D4D",
+        height=0.55,
+    )
+    ax_sets.set_yticks(y_sets)
+    ax_sets.set_yticklabels(
+        [SUBSET_LABELS[name] for name in set_order],
+        fontsize=6,
+    )
+    ax_sets.invert_yaxis()
+    ax_sets.set_xlabel("Patients", fontsize=7)
+    ax_sets.tick_params(axis="x", labelsize=6)
+    ax_sets.spines["left"].set_visible(False)
+    ax_sets.tick_params(axis="y", length=0)
+
+    x = np.arange(len(combinations))
+    ax_bars.bar(
+        x,
+        combinations["count"],
+        color="#4D4D4D",
+        width=0.62,
+    )
+    for xpos, count in zip(x, combinations["count"]):
+        ax_bars.text(
+            xpos,
+            count,
+            str(int(count)),
+            ha="center",
+            va="bottom",
+            fontsize=6,
+        )
+    ax_bars.yaxis.tick_right()
+    ax_bars.yaxis.set_label_position("right")
+    ax_bars.set_ylabel("Patients", fontsize=7)
+    ax_bars.tick_params(axis="x", bottom=False, labelbottom=False)
+    ax_bars.tick_params(axis="y", labelsize=6)
+
+    ax_matrix.set_yticks(np.arange(len(set_order)))
+    ax_matrix.set_yticklabels([])
+    ax_matrix.set_ylim(len(set_order) - 0.5, -0.5)
+    ax_matrix.set_ylabel("")
+    ax_matrix.tick_params(axis="y", length=0)
+    for xpos, row in combinations.iterrows():
+        selected = [index for index, name in enumerate(set_order) if row[name]]
+        if selected:
+            ax_matrix.plot(
+                [xpos, xpos],
+                [min(selected), max(selected)],
+                color="#4D4D4D",
+                linewidth=1.0,
+                zorder=1,
+            )
+        ax_matrix.scatter(
+            [xpos] * len(selected),
+            selected,
+            s=16,
+            color="#0072B2" if len(selected) > 1 else "#4D4D4D",
+            zorder=2,
+        )
+    ax_matrix.set_xticks(x)
+    ax_matrix.set_xticklabels([])
+    ax_matrix.set_xlabel("Intersection pattern", fontsize=7)
+    ax_matrix.tick_params(axis="x", bottom=False)
+    ax_matrix.spines["left"].set_visible(False)
+
+    source = combinations.copy()
+    source["row_index"] = np.arange(len(source))
+    source.to_csv(
+        output_prefix.with_name(output_prefix.name + ".source_data.csv"),
+        index=False,
+    )
+    export_panel(
+        fig,
+        output_prefix,
+        multi_axis=True,
+        alignment_options={
+            "exemptions": [
+                {
+                    "panels": ["sets"],
+                    "checks": ["panel-width", "row"],
+                    "reason": (
+                        "Set-size bars intentionally occupy a narrower "
+                        "companion axis than the intersection grid."
+                    ),
+                }
+            ]
+        },
+    )
