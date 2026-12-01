@@ -592,3 +592,326 @@ def plot_upset_panel(
             ]
         },
     )
+
+
+def _topk_models(rank_table: pd.DataFrame, dataset: str) -> list[str]:
+    if dataset == "IEI":
+        return list(MODEL_ORDER)
+    return [
+        "VIPER-Decontam",
+        "Base",
+        "GeneT",
+        "Xrare",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+    ]
+
+
+def _bootstrap_topk(
+    ranks: np.ndarray,
+    patient_positions: np.ndarray,
+    patient_count: int,
+    *,
+    n_resamples: int,
+    seed: int,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(
+        0,
+        patient_count,
+        size=(n_resamples, patient_count),
+    )
+    output = np.empty((100, 2), dtype=float)
+    for k in range(1, 101):
+        hits = (ranks <= k).astype(float)
+        bootstrap = []
+        for draw in draws:
+            weights = patient_positions[draw].sum(axis=0)
+            bootstrap.append(float(weights @ hits / weights.sum()))
+        output[k - 1] = np.percentile(bootstrap, [2.5, 97.5])
+    return output
+
+
+def plot_topk_panel(
+    rank_table: pd.DataFrame,
+    dataset: str,
+    output_prefix: Path,
+    *,
+    include_patient_ci: bool = True,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+) -> None:
+    configure_style()
+    models = _topk_models(rank_table, dataset)
+    patients = sorted(rank_table["patient"].unique())
+    patient_index = {patient: index for index, patient in enumerate(patients)}
+    patient_positions = np.zeros((len(patients), len(rank_table)), dtype=np.int16)
+    for row_index, patient in enumerate(rank_table["patient"]):
+        patient_positions[patient_index[patient], row_index] = 1
+
+    source_rows = []
+    curves = {}
+    for model in models:
+        ranks = pd.to_numeric(rank_table[model], errors="coerce").to_numpy()
+        hits = [(ranks <= k).sum() for k in range(1, 101)]
+        recalls = np.asarray(hits, dtype=float) / len(rank_table)
+        if include_patient_ci:
+            intervals = _bootstrap_topk(
+                ranks,
+                patient_positions,
+                len(patients),
+                n_resamples=n_resamples,
+                seed=seed,
+            )
+        else:
+            intervals = np.column_stack([recalls, recalls])
+        display_name = (
+            "Xrare"
+            if dataset == "IRD" and model == "Xrare observed"
+            else model
+        )
+        curves[display_name] = (recalls, intervals, model)
+        for k in range(1, 101):
+            source_rows.append(
+                {
+                    "dataset": dataset,
+                    "k": k,
+                    "model": display_name,
+                    "hits": int(hits[k - 1]),
+                    "total": len(rank_table),
+                    "patients": len(patients),
+                    "recall": recalls[k - 1],
+                    "ci_low": intervals[k - 1, 0],
+                    "ci_high": intervals[k - 1, 1],
+                }
+            )
+
+    fig, ax = plt.subplots(figsize=(85 / 25.4, 75 / 25.4))
+    k_values = np.arange(1, 101)
+    color_map = dict(MODEL_COLORS)
+    color_map.setdefault("Xrare", MODEL_COLORS["Xrare observed"])
+    for display_name, (recalls, intervals, original) in curves.items():
+        color = color_map.get(display_name, "#777777")
+        linewidth = 1.8 if display_name == "VIPER-Decontam" else 1.0
+        ax.plot(
+            k_values,
+            recalls,
+            color=color,
+            linewidth=linewidth,
+            label=display_name,
+        )
+        if include_patient_ci:
+            ax.fill_between(
+                k_values,
+                intervals[:, 0],
+                intervals[:, 1],
+                color=color,
+                alpha=0.10,
+                linewidth=0,
+            )
+    for threshold in (1, 5, 10):
+        ax.axvline(threshold, color="#B0B0B0", linewidth=0.6, linestyle=":")
+    ax.set_xlim(1, 100)
+    ax.set_ylim(0, 1.02)
+    ax.set_xlabel("Top-k")
+    ax.set_ylabel("Variant-level recall")
+    ax.set_xticks([1, 5, 10, 20, 50, 100])
+    ax.legend(
+        loc="lower right",
+        fontsize=5.5,
+        handlelength=1.6,
+        borderaxespad=0.3,
+    )
+    source = pd.DataFrame(source_rows)
+    source.to_csv(
+        output_prefix.with_name(output_prefix.name + ".source_data.csv"),
+        index=False,
+    )
+    export_panel(fig, output_prefix, multi_axis=False)
+
+
+def _candidate_statistics(
+    counts: pd.DataFrame,
+    *,
+    reference: str,
+    mode: str,
+    n_resamples: int,
+    seed: int,
+) -> pd.DataFrame:
+    models = [
+        model
+        for model in counts.columns
+        if model != "patient" and model != reference
+    ]
+    if mode == "legacy":
+        records = []
+        for model in models:
+            differences = counts[reference] - counts[model]
+            p_value = (
+                1.0
+                if (differences == 0).all()
+                else float(
+                    stats.wilcoxon(
+                        counts[reference],
+                        counts[model],
+                        alternative="two-sided",
+                    ).pvalue
+                )
+            )
+            records.append({"model": model, "p_raw": p_value})
+        result = pd.DataFrame(records)
+        result["p_bh"] = multipletests(
+            result["p_raw"],
+            method="fdr_bh",
+        )[1]
+        return result
+
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, len(counts), size=(n_resamples, len(counts)))
+    records = []
+    reference_values = counts[reference].to_numpy(dtype=float)
+    for model in models:
+        values = counts[model].to_numpy(dtype=float)
+        estimate = float(values.mean() - reference_values.mean())
+        bootstrap = []
+        for draw in draws:
+            bootstrap.append(
+                float(
+                    values[draw].mean()
+                    - reference_values[draw].mean()
+                )
+            )
+        low, high = np.percentile(bootstrap, [2.5, 97.5])
+        records.append(
+            {
+                "model": model,
+                "mean_difference": estimate,
+                "ci_low": float(low),
+                "ci_high": float(high),
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def plot_candidate_count_panel(
+    counts: pd.DataFrame,
+    stats_mode: str,
+    output_prefix: Path,
+    *,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+) -> None:
+    configure_style()
+    if stats_mode not in {"legacy", "patient_cluster"}:
+        raise ValueError("stats_mode must be legacy or patient_cluster")
+    reference = "VIPER-Decontam"
+    models = [
+        "VIPER-Decontam",
+        "VIPER-Full",
+        "GeneT",
+        "Xrare",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+        "Original(input)",
+    ]
+    values = [np.log1p(counts[model].to_numpy(dtype=float)) for model in models]
+
+    fig, ax = plt.subplots(figsize=(120 / 25.4, 65 / 25.4))
+    box = ax.boxplot(
+        values,
+        patch_artist=True,
+        widths=0.55,
+        showfliers=False,
+        medianprops={"color": "black", "linewidth": 1.0},
+    )
+    color_map = dict(MODEL_COLORS)
+    color_map["VIPER-Full"] = "#7A7A7A"
+    color_map["Xrare"] = MODEL_COLORS["Xrare observed"]
+    color_map["Original(input)"] = "#A6A6A6"
+    for patch, model in zip(box["boxes"], models):
+        patch.set_facecolor(color_map.get(model, "#999999"))
+        patch.set_alpha(0.65)
+        patch.set_edgecolor("#333333")
+
+    stats_table = _candidate_statistics(
+        counts,
+        reference=reference,
+        mode=stats_mode,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+    if stats_mode == "patient_cluster":
+        for index, model in enumerate(models, start=1):
+            values_model = counts[model].to_numpy(dtype=float)
+            rng = np.random.default_rng(seed)
+            draws = rng.integers(
+                0,
+                len(values_model),
+                size=(n_resamples, len(values_model)),
+            )
+            means = np.array(
+                [values_model[draw].mean() for draw in draws]
+            )
+            mean = values_model.mean()
+            low, high = np.percentile(means, [2.5, 97.5])
+            ax.errorbar(
+                index,
+                np.log1p(mean),
+                yerr=np.array(
+                    [
+                        [np.log1p(mean) - np.log1p(low)],
+                        [np.log1p(high) - np.log1p(mean)],
+                    ]
+                ),
+                fmt="D",
+                color="black",
+                markersize=3,
+                capsize=2,
+                linewidth=0.8,
+                zorder=4,
+            )
+    else:
+        top = ax.get_ylim()[1]
+        for index, model in enumerate(models[1:], start=2):
+            row = stats_table.set_index("model").loc[model]
+            p_value = float(row["p_bh"])
+            symbol = (
+                "***"
+                if p_value < 0.001
+                else "**"
+                if p_value < 0.01
+                else "*"
+                if p_value < 0.05
+                else "ns"
+            )
+            ax.text(
+                index,
+                0.96 * top,
+                symbol,
+                ha="center",
+                va="bottom",
+                fontsize=6,
+            )
+
+    ax.set_xticks(np.arange(1, len(models) + 1))
+    ax.set_xticklabels(models, rotation=28, ha="right")
+    ax.set_ylabel("Phenotype-positive calls + 1 (log scale)")
+    ticks = [0, 1, 5, 10, 50, 100, 1000, 10000, 100000]
+    ax.set_yticks(np.log1p(ticks))
+    ax.set_yticklabels([str(value) for value in ticks])
+    source = counts.melt(
+        id_vars="patient",
+        var_name="model",
+        value_name="count",
+    )
+    source.to_csv(
+        output_prefix.with_name(output_prefix.name + ".source_data.csv"),
+        index=False,
+    )
+    stats_table.to_csv(
+        output_prefix.with_name(output_prefix.name + ".stats.csv"),
+        index=False,
+    )
+    export_panel(fig, output_prefix, multi_axis=False)

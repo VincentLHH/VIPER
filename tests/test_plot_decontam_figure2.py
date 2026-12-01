@@ -12,6 +12,8 @@ from scripts.plot_decontam_figure2 import (
     build_ird_rank_table,
     build_subset_table,
     configure_style,
+    plot_candidate_count_panel,
+    plot_topk_panel,
     plot_upset_panel,
     subset_rank_legacy_stats,
     subset_top10_patient_bootstrap,
@@ -184,3 +186,63 @@ def test_upset_panel_outputs_three_formats(tmp_path):
     assert (tmp_path / "fig2e.svg").exists()
     assert (tmp_path / "fig2e.png").exists()
     assert (tmp_path / "fig2e.source_data.csv").exists()
+
+
+@pytest.mark.parametrize(
+    ("dataset", "rows", "patients", "top1", "top5", "top10"),
+    [
+        ("IEI", 258, 205, 170, 226, 241),
+        ("IRD", 93, 61, 55, 83, 93),
+    ],
+)
+def test_topk_panel_exports_and_matches_expected_counts(
+    tmp_path,
+    dataset,
+    rows,
+    patients,
+    top1,
+    top5,
+    top10,
+):
+    ranks = (
+        build_iei_rank_table(PER_VARIANT, S2)
+        if dataset == "IEI"
+        else build_ird_rank_table(PER_VARIANT, IRD_SUMMARY)
+    )
+    prefix = tmp_path / f"{dataset.lower()}_topk"
+
+    plot_topk_panel(
+        ranks,
+        dataset,
+        prefix,
+        n_resamples=100,
+    )
+
+    source = pd.read_csv(f"{prefix}.source_data.csv")
+    vipr = source[source["model"] == "VIPER-Decontam"].set_index("k")["hits"]
+    assert source["total"].max() == rows
+    assert source["patients"].max() == patients
+    assert (vipr[1], vipr[5], vipr[10]) == (top1, top5, top10)
+    assert (tmp_path / f"{dataset.lower()}_topk.pdf").exists()
+
+
+def test_candidate_count_panel_exports_both_stat_modes(tmp_path):
+    counts = build_candidate_counts(
+        PER_VARIANT,
+        INFERENCE,
+        RANGES,
+        SAMPLE_MAP,
+        LEGACY_COUNTS,
+        S2,
+    )
+
+    for mode in ("legacy", "patient_cluster"):
+        prefix = tmp_path / f"candidate_counts_{mode}"
+        plot_candidate_count_panel(
+            counts,
+            mode,
+            prefix,
+            n_resamples=100,
+        )
+        assert (tmp_path / f"candidate_counts_{mode}.pdf").exists()
+        assert (tmp_path / f"candidate_counts_{mode}.stats.csv").exists()
