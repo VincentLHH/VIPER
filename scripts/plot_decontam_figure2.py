@@ -8,7 +8,16 @@ from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/viper-mpl")
 
+import numpy as np
 import pandas as pd
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+
+from scripts.evaluate_decontam_results import (
+    IEI_EXCLUDED_CONSEQUENCES,
+    rank_sample_records,
+    read_results_by_sample,
+)
 
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -141,3 +150,197 @@ def build_subset_table(s2_path: Path) -> pd.DataFrame:
     for name, position in positions.items():
         table[name] = s2.iloc[:, position].fillna(0).astype(bool)
     return table
+
+
+def build_candidate_counts(
+    per_variant_path: Path,
+    inference_results_path: Path,
+    sample_ranges_path: Path,
+    sample_map_path: Path,
+    legacy_counts_path: Path,
+    s2_path: Path,
+) -> pd.DataFrame:
+    sample_map = pd.read_csv(sample_map_path, encoding="utf-8-sig")
+    case_by_sample = {
+        str(row.CASE_ID): str(int(row.CASE_NUM_ID))
+        for row in sample_map.itertuples(index=False)
+    }
+    samples = read_results_by_sample(
+        sample_ranges_path,
+        inference_results_path,
+        "IEI",
+    )
+    new_counts = {}
+    for sample in samples:
+        patient = case_by_sample.get(str(sample["sample_name"]))
+        if patient is None:
+            continue
+        ranked = rank_sample_records(
+            sample["records"],
+            IEI_EXCLUDED_CONSEQUENCES,
+        )
+        new_counts[patient] = sum(
+            record["response"] == "positive" for record in ranked
+        )
+
+    s2 = pd.read_excel(s2_path, sheet_name="S2", header=3)
+    order = (
+        s2.iloc[:, 0]
+        .astype(int)
+        .astype(str)
+        .drop_duplicates()
+        .tolist()
+    )
+    legacy = pd.read_excel(legacy_counts_path, sheet_name="CandidateCounts")
+    sample_ids = (
+        pd.read_excel(legacy_counts_path, sheet_name="Upset")["sample_id"]
+        .astype(str)
+        .tolist()
+    )
+    if len(legacy) != len(order) or sample_ids != order:
+        raise ValueError("candidate count order does not match S2")
+
+    result = pd.DataFrame({"patient": order})
+    result["VIPER-Decontam"] = result["patient"].map(new_counts)
+    if result["VIPER-Decontam"].isna().any():
+        raise ValueError("missing VIPER-Decontam candidate count")
+    if int(result["VIPER-Decontam"].sum()) != 2047:
+        raise ValueError("unexpected VIPER-Decontam candidate count")
+
+    legacy = legacy.rename(
+        columns={"VIPER": "VIPER-Full", "Phenix": "PhenIX"}
+    )
+    for column in [
+        "Original(input)",
+        "VIPER-Full",
+        "GeneT",
+        "Xrare",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+    ]:
+        result[column] = legacy[column].to_numpy()
+    return result
+
+
+def _subset_rank_rows(
+    rank_table: pd.DataFrame,
+    subset_table: pd.DataFrame,
+    subset_name: str,
+) -> pd.DataFrame:
+    if subset_name not in subset_table.columns:
+        raise KeyError(f"unknown subset: {subset_name}")
+    members = subset_table[subset_table[subset_name]][["patient", "cpra"]]
+    result = rank_table.merge(
+        members,
+        on=["patient", "cpra"],
+        how="inner",
+        validate="one_to_one",
+    )
+    if result.empty:
+        raise ValueError(f"subset {subset_name} selected no rows")
+    return result
+
+
+def subset_rank_legacy_stats(
+    rank_table: pd.DataFrame,
+    subset_table: pd.DataFrame,
+    subset_name: str,
+    reference: str = "VIPER-Decontam",
+) -> pd.DataFrame:
+    rows = _subset_rank_rows(rank_table, subset_table, subset_name)
+    models = [
+        "VIPER-Decontam",
+        "Base",
+        "GeneT",
+        "Xrare observed",
+        "Xrare rank-augmented",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+    ]
+    records = []
+    for model in models:
+        if model == reference:
+            p_value = 1.0
+            paired_n = len(rows)
+        else:
+            paired = rows[[reference, model]].dropna()
+            paired_n = len(paired)
+            differences = paired[reference] - paired[model]
+            if paired_n < 3 or (differences == 0).all():
+                p_value = 1.0
+            else:
+                p_value = float(
+                    stats.wilcoxon(
+                        paired[reference],
+                        paired[model],
+                        alternative="two-sided",
+                    ).pvalue
+                )
+        records.append(
+            {
+                "model": model,
+                "n": paired_n,
+                "p_raw": p_value,
+                "top10_recall": float((rows[model] <= 10).mean()),
+            }
+        )
+    result = pd.DataFrame(records)
+    result["p_bh"] = multipletests(result["p_raw"], method="fdr_bh")[1]
+    return result
+
+
+def subset_top10_patient_bootstrap(
+    rank_table: pd.DataFrame,
+    subset_table: pd.DataFrame,
+    subset_name: str,
+    *,
+    reference: str = "VIPER-Decontam",
+    n_resamples: int = 10_000,
+    seed: int = 42,
+) -> pd.DataFrame:
+    rows = _subset_rank_rows(rank_table, subset_table, subset_name)
+    models = [
+        "VIPER-Decontam",
+        "Base",
+        "GeneT",
+        "Xrare observed",
+        "Xrare rank-augmented",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+    ]
+    patients = sorted(rows["patient"].unique())
+    patient_index = {patient: index for index, patient in enumerate(patients)}
+    patient_counts = np.zeros((len(patients), len(rows)), dtype=np.int16)
+    for row_index, patient in enumerate(rows["patient"]):
+        patient_counts[patient_index[patient], row_index] = 1
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(
+        0,
+        len(patients),
+        size=(n_resamples, len(patients)),
+    )
+    records = []
+    for model in models:
+        hits = (pd.to_numeric(rows[model], errors="coerce") <= 10).to_numpy(
+            dtype=float
+        )
+        estimate = float(hits.mean())
+        bootstrap = []
+        for draw in draws:
+            weights = patient_counts[draw].sum(axis=0)
+            bootstrap.append(float(weights @ hits / weights.sum()))
+        low, high = np.percentile(bootstrap, [2.5, 97.5])
+        records.append(
+            {
+                "model": model,
+                "estimate": estimate,
+                "ci_low": float(low),
+                "ci_high": float(high),
+                "patients": len(patients),
+                "variants": len(rows),
+            }
+        )
+    return pd.DataFrame(records)

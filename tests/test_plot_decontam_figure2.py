@@ -4,9 +4,12 @@ import pandas as pd
 import pytest
 
 from scripts.plot_decontam_figure2 import (
+    build_candidate_counts,
     build_iei_rank_table,
     build_ird_rank_table,
     build_subset_table,
+    subset_rank_legacy_stats,
+    subset_top10_patient_bootstrap,
 )
 
 
@@ -29,6 +32,28 @@ S2 = (
     / "Supplementary Tables-20261127.xlsx"
 )
 IRD_SUMMARY = VIPER_ROOT / "data" / "IRD" / "summary-62S.xlsx"
+INFERENCE = (
+    VIPER_ROOT
+    / "data"
+    / "output"
+    / "IEI-decontam-261126"
+    / "IEI-results.jsonl"
+)
+RANGES = (
+    VIPER_ROOT
+    / "data"
+    / "output"
+    / "IEI-decontam-261126"
+    / "sample_ranges_VIPER.csv"
+)
+SAMPLE_MAP = VIPER_ROOT / "data" / "sample_id_map.csv"
+LEGACY_COUNTS = (
+    VIPER_ROOT
+    / "code"
+    / "VIPER"
+    / "Eval"
+    / "combined_results_IEI.xlsx"
+)
 
 
 def test_build_iei_rank_table_has_expected_models_and_shape():
@@ -67,3 +92,67 @@ def test_build_subset_table_preserves_expected_membership():
             rows,
             patients,
         )
+
+
+def test_candidate_counts_align_to_205_patients():
+    counts = build_candidate_counts(
+        PER_VARIANT,
+        INFERENCE,
+        RANGES,
+        SAMPLE_MAP,
+        LEGACY_COUNTS,
+        S2,
+    )
+
+    assert counts.shape[0] == 205
+    assert counts["VIPER-Decontam"].sum() == 2047
+    assert set(counts.columns) >= {
+        "patient",
+        "VIPER-Decontam",
+        "VIPER-Full",
+        "GeneT",
+        "Xrare",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+    }
+
+
+def test_legacy_subset_statistics_return_one_row_per_model():
+    ranks = build_iei_rank_table(PER_VARIANT, S2)
+    subsets = build_subset_table(S2)
+
+    result = subset_rank_legacy_stats(
+        ranks,
+        subsets,
+        "cvid_distinct_var",
+    )
+
+    assert set(result["model"]) == {
+        "VIPER-Decontam",
+        "Base",
+        "GeneT",
+        "Xrare observed",
+        "Xrare rank-augmented",
+        "Exomiser",
+        "PHIVE",
+        "PhenIX",
+    }
+    assert result["p_bh"].between(0, 1).all()
+
+
+def test_patient_bootstrap_uses_shared_patient_draws():
+    ranks = build_iei_rank_table(PER_VARIANT, S2)
+    subsets = build_subset_table(S2)
+
+    result = subset_top10_patient_bootstrap(
+        ranks,
+        subsets,
+        "cvid_distinct_var",
+        n_resamples=100,
+        seed=42,
+    )
+    vipr = result.set_index("model").loc["VIPER-Decontam"]
+
+    assert vipr["estimate"] == pytest.approx(143 / 156)
+    assert 0 <= vipr["ci_low"] <= vipr["ci_high"] <= 1
