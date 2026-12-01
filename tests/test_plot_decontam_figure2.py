@@ -13,6 +13,7 @@ from scripts.plot_decontam_figure2 import (
     build_subset_table,
     configure_style,
     plot_candidate_count_panel,
+    plot_subset_panel,
     plot_topk_panel,
     plot_upset_panel,
     subset_rank_legacy_stats,
@@ -246,3 +247,41 @@ def test_candidate_count_panel_exports_both_stat_modes(tmp_path):
         )
         assert (tmp_path / f"candidate_counts_{mode}.pdf").exists()
         assert (tmp_path / f"candidate_counts_{mode}.stats.csv").exists()
+
+
+@pytest.mark.parametrize(
+    ("subset", "rows", "patients", "top10_hits"),
+    [
+        ("cvid_distinct_var", 156, 128, 143),
+        ("same_gene_het_pheno", 123, 113, 113),
+        ("same_var_het_pheno", 13, 12, 13),
+        ("comp_het", 62, 31, 58),
+    ],
+)
+def test_subset_panels_export_both_statistics(
+    tmp_path,
+    subset,
+    rows,
+    patients,
+    top10_hits,
+):
+    ranks = build_iei_rank_table(PER_VARIANT, S2)
+    subsets = build_subset_table(S2)
+
+    for mode in ("legacy", "patient_cluster"):
+        prefix = tmp_path / f"{subset}_{mode}"
+        plot_subset_panel(
+            ranks,
+            subsets,
+            subset,
+            mode,
+            prefix,
+            n_resamples=100,
+        )
+        source = pd.read_csv(f"{prefix}.source_data.csv")
+        assert source["patient"].nunique() == patients
+        assert source["cpra"].nunique() <= rows
+        vipr_top10 = (
+            source[source["model"] == "VIPER-Decontam"]["adjusted_rank"] <= 10
+        ).sum()
+        assert vipr_top10 == top10_hits

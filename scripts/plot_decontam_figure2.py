@@ -52,7 +52,7 @@ MODEL_COLORS = {
     "Base": "#4D4D4D",
     "GeneT": "#CC79A7",
     "Xrare observed": "#E69F00",
-    "Xrare rank-augmented": "#F0E442",
+    "Xrare rank-augmented": "#B8860B",
     "Exomiser": "#0072B2",
     "PHIVE": "#009E73",
     "PhenIX": "#56B4E9",
@@ -915,3 +915,168 @@ def plot_candidate_count_panel(
         index=False,
     )
     export_panel(fig, output_prefix, multi_axis=False)
+
+
+def plot_subset_panel(
+    rank_table: pd.DataFrame,
+    subset_table: pd.DataFrame,
+    subset_name: str,
+    stats_mode: str,
+    output_prefix: Path,
+    *,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+) -> None:
+    configure_style()
+    if stats_mode not in {"legacy", "patient_cluster"}:
+        raise ValueError("stats_mode must be legacy or patient_cluster")
+    rows = _subset_rank_rows(rank_table, subset_table, subset_name)
+    models = list(MODEL_ORDER)
+    if stats_mode == "legacy":
+        statistics = subset_rank_legacy_stats(
+            rank_table,
+            subset_table,
+            subset_name,
+        )
+        estimates = statistics.set_index("model")["top10_recall"]
+        intervals = None
+    else:
+        statistics = subset_top10_patient_bootstrap(
+            rank_table,
+            subset_table,
+            subset_name,
+            n_resamples=n_resamples,
+            seed=seed,
+        )
+        estimates = statistics.set_index("model")["estimate"]
+        intervals = statistics.set_index("model")[
+            ["ci_low", "ci_high"]
+        ]
+
+    display_names = {
+        "VIPER-Decontam": "VIPER-Decontam",
+        "Base": "Base",
+        "GeneT": "GeneT",
+        "Xrare observed": "Xrare obs.",
+        "Xrare rank-augmented": "Xrare aug.",
+        "Exomiser": "Exomiser",
+        "PHIVE": "PHIVE",
+        "PhenIX": "PhenIX",
+    }
+    fig, (ax_rank, ax_top10) = plt.subplots(
+        2,
+        1,
+        figsize=(85 / 25.4, 100 / 25.4),
+        sharex=True,
+        gridspec_kw={"height_ratios": [2.2, 1.0], "hspace": 0.08},
+    )
+    rng = np.random.default_rng(seed)
+    upper = np.nanpercentile(
+        rows[models].to_numpy(dtype=float),
+        95,
+    )
+    for index, model in enumerate(models, start=1):
+        values = pd.to_numeric(rows[model], errors="coerce").dropna().to_numpy()
+        plotted = np.clip(values, 0, upper)
+        jitter = rng.uniform(-0.16, 0.16, size=len(plotted))
+        ax_rank.scatter(
+            index + jitter,
+            plotted,
+            s=3.5,
+            color=MODEL_COLORS[model],
+            alpha=0.55,
+            linewidths=0,
+            rasterized=True,
+        )
+        med = np.median(plotted)
+        ax_rank.plot(
+            [index - 0.23, index + 0.23],
+            [med, med],
+            color="black",
+            linewidth=1.0,
+        )
+    ax_rank.set_ylabel("Adjusted rank")
+    ax_rank.set_ylim(0, upper * 1.03)
+    ax_rank.tick_params(axis="x", bottom=False, labelbottom=False)
+    ax_rank.set_title(SUBSET_LABELS[subset_name], loc="left", fontsize=8)
+
+    x_positions = np.arange(1, len(models) + 1)
+    bar_values = np.array([estimates[model] for model in models], dtype=float)
+    ax_top10.bar(
+        x_positions,
+        bar_values,
+        color=[MODEL_COLORS[model] for model in models],
+        width=0.62,
+        alpha=0.85,
+    )
+    ax_top10.set_ylim(0, 1.08)
+    ax_top10.set_ylabel("Top-10 recall")
+    ax_top10.set_xticks(x_positions)
+    ax_top10.set_xticklabels(
+        [display_names[model] for model in models],
+        rotation=35,
+        ha="right",
+    )
+    if stats_mode == "legacy":
+        stats_indexed = statistics.set_index("model")
+        for index, model in enumerate(models):
+            p_value = float(stats_indexed.loc[model, "p_bh"])
+            symbol = (
+                "***"
+                if p_value < 0.001
+                else "**"
+                if p_value < 0.01
+                else "*"
+                if p_value < 0.05
+                else "ns"
+            )
+            ax_top10.text(
+                x_positions[index],
+                min(1.04, bar_values[index] + 0.06),
+                symbol,
+                ha="center",
+                va="bottom",
+                fontsize=6,
+            )
+    else:
+        yerr = np.array(
+            [
+                bar_values - np.array([intervals.loc[m, "ci_low"] for m in models]),
+                np.array([intervals.loc[m, "ci_high"] for m in models]) - bar_values,
+            ]
+        )
+        ax_top10.errorbar(
+            x_positions,
+            bar_values,
+            yerr=yerr,
+            fmt="none",
+            ecolor="black",
+            capsize=2,
+            linewidth=0.7,
+        )
+
+    source_rows = []
+    for model in models:
+        for row in rows[["patient", "cpra", model]].itertuples(index=False):
+            source_rows.append(
+                {
+                    "subset": subset_name,
+                    "model": model,
+                    "patient": row[0],
+                    "cpra": row[1],
+                    "adjusted_rank": row[2],
+                }
+            )
+    pd.DataFrame(source_rows).to_csv(
+        output_prefix.with_name(output_prefix.name + ".source_data.csv"),
+        index=False,
+    )
+    statistics.to_csv(
+        output_prefix.with_name(output_prefix.name + ".stats.csv"),
+        index=False,
+    )
+    export_panel(
+        fig,
+        output_prefix,
+        multi_axis=True,
+    )
