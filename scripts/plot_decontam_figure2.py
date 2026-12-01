@@ -5,6 +5,11 @@ from __future__ import annotations
 
 import os
 import sys
+import argparse
+import hashlib
+import json
+import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/viper-mpl")
@@ -355,16 +360,15 @@ def subset_top10_patient_bootstrap(
         len(patients),
         size=(n_resamples, len(patients)),
     )
+    weights = patient_counts[draws].sum(axis=1).astype(float)
+    denominator = weights.sum(axis=1)
     records = []
     for model in models:
         hits = (pd.to_numeric(rows[model], errors="coerce") <= 10).to_numpy(
             dtype=float
         )
         estimate = float(hits.mean())
-        bootstrap = []
-        for draw in draws:
-            weights = patient_counts[draw].sum(axis=0)
-            bootstrap.append(float(weights @ hits / weights.sum()))
+        bootstrap = (weights @ hits) / denominator
         low, high = np.percentile(bootstrap, [2.5, 97.5])
         records.append(
             {
@@ -439,6 +443,7 @@ def export_panel(
     alignment_options: dict[str, object] | None = None,
 ) -> None:
     output_prefix.parent.mkdir(parents=True, exist_ok=True)
+    fig.canvas.draw()
     if multi_axis:
         _audit_alignment(
             fig,
@@ -622,15 +627,12 @@ def _bootstrap_topk(
         patient_count,
         size=(n_resamples, patient_count),
     )
-    output = np.empty((100, 2), dtype=float)
-    for k in range(1, 101):
-        hits = (ranks <= k).astype(float)
-        bootstrap = []
-        for draw in draws:
-            weights = patient_positions[draw].sum(axis=0)
-            bootstrap.append(float(weights @ hits / weights.sum()))
-        output[k - 1] = np.percentile(bootstrap, [2.5, 97.5])
-    return output
+    weights = patient_positions[draws].sum(axis=1).astype(float)
+    denominator = weights.sum(axis=1, keepdims=True)
+    k_values = np.arange(1, 101)
+    hits = (ranks[:, None] <= k_values[None, :]).astype(float)
+    bootstrap = (weights @ hits) / denominator
+    return np.percentile(bootstrap, [2.5, 97.5], axis=0).T
 
 
 def plot_topk_panel(
@@ -896,9 +898,23 @@ def plot_candidate_count_panel(
             )
 
     ax.set_xticks(np.arange(1, len(models) + 1))
-    ax.set_xticklabels(models, rotation=28, ha="right")
-    ax.set_ylabel("Phenotype-positive calls + 1 (log scale)")
-    ticks = [0, 1, 5, 10, 50, 100, 1000, 10000, 100000]
+    candidate_labels = {
+        "VIPER-Decontam": "VIPER\nDecontam",
+        "VIPER-Full": "VIPER\nFull",
+        "GeneT": "GeneT",
+        "Xrare": "Xrare",
+        "Exomiser": "Exomiser",
+        "PHIVE": "PHIVE",
+        "PhenIX": "PhenIX",
+        "Original(input)": "Raw\ninput",
+    }
+    ax.set_xticklabels(
+        [candidate_labels[model] for model in models],
+        ha="center",
+        rotation_mode="anchor",
+    )
+    ax.set_ylabel("Calls + 1 (log)")
+    ticks = [0, 1, 10, 100, 1000, 10000, 100000]
     ax.set_yticks(np.log1p(ticks))
     ax.set_yticklabels([str(value) for value in ticks])
     source = counts.melt(
@@ -914,6 +930,7 @@ def plot_candidate_count_panel(
         output_prefix.with_name(output_prefix.name + ".stats.csv"),
         index=False,
     )
+    fig.subplots_adjust(left=0.22, right=0.98, bottom=0.28, top=0.97)
     export_panel(fig, output_prefix, multi_axis=False)
 
 
@@ -954,11 +971,11 @@ def plot_subset_panel(
         ]
 
     display_names = {
-        "VIPER-Decontam": "VIPER-Decontam",
+        "VIPER-Decontam": "VIPER\nDecontam",
         "Base": "Base",
         "GeneT": "GeneT",
-        "Xrare observed": "Xrare obs.",
-        "Xrare rank-augmented": "Xrare aug.",
+        "Xrare observed": "Xrare\nobs.",
+        "Xrare rank-augmented": "Xrare\naug.",
         "Exomiser": "Exomiser",
         "PHIVE": "PHIVE",
         "PhenIX": "PhenIX",
@@ -1009,14 +1026,16 @@ def plot_subset_panel(
         width=0.62,
         alpha=0.85,
     )
-    ax_top10.set_ylim(0, 1.08)
+    ax_top10.set_ylim(0, 1.20)
     ax_top10.set_ylabel("Top-10 recall")
     ax_top10.set_xticks(x_positions)
     ax_top10.set_xticklabels(
         [display_names[model] for model in models],
-        rotation=35,
-        ha="right",
+        ha="center",
+        fontsize=5.8,
+        rotation_mode="anchor",
     )
+    ax_top10.set_xlim(0.4, len(models) + 0.6)
     if stats_mode == "legacy":
         stats_indexed = statistics.set_index("model")
         for index, model in enumerate(models):
@@ -1032,7 +1051,7 @@ def plot_subset_panel(
             )
             ax_top10.text(
                 x_positions[index],
-                min(1.04, bar_values[index] + 0.06),
+                1.08,
                 symbol,
                 ha="center",
                 va="bottom",
@@ -1075,8 +1094,242 @@ def plot_subset_panel(
         output_prefix.with_name(output_prefix.name + ".stats.csv"),
         index=False,
     )
+    fig.subplots_adjust(left=0.16, right=0.98, bottom=0.25, top=0.97)
     export_panel(
         fig,
         output_prefix,
         multi_axis=True,
     )
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_manifest(
+    *,
+    panel_files: list[Path],
+    input_paths: list[Path],
+    row_counts: dict[str, int],
+) -> dict[str, object]:
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "panel_count": len(panel_files),
+        "panel_files": [str(path) for path in panel_files],
+        "row_counts": row_counts,
+        "inputs": [
+            {
+                "path": str(path.resolve()),
+                "size_bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
+            for path in input_paths
+        ],
+    }
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=VIPER_ROOT / "audit" / "figure2_decontam_20261201",
+    )
+    parser.add_argument(
+        "--per-variant",
+        type=Path,
+        default=(
+            VIPER_ROOT
+            / "audit"
+            / "decontam_evaluation_20261130"
+            / "per_variant.tsv"
+        ),
+    )
+    parser.add_argument(
+        "--s2",
+        type=Path,
+        default=(
+            VIPER_ROOT
+            / "revision"
+            / "1130"
+            / "Supplementary Tables-20261127.xlsx"
+        ),
+    )
+    parser.add_argument(
+        "--ird-summary",
+        type=Path,
+        default=VIPER_ROOT / "data" / "IRD" / "summary-62S.xlsx",
+    )
+    parser.add_argument(
+        "--iei-results",
+        type=Path,
+        default=(
+            VIPER_ROOT
+            / "data"
+            / "output"
+            / "IEI-decontam-261126"
+            / "IEI-results.jsonl"
+        ),
+    )
+    parser.add_argument(
+        "--iei-ranges",
+        type=Path,
+        default=(
+            VIPER_ROOT
+            / "data"
+            / "output"
+            / "IEI-decontam-261126"
+            / "sample_ranges_VIPER.csv"
+        ),
+    )
+    parser.add_argument(
+        "--sample-map",
+        type=Path,
+        default=VIPER_ROOT / "data" / "sample_id_map.csv",
+    )
+    parser.add_argument(
+        "--legacy-counts",
+        type=Path,
+        default=(
+            VIPER_ROOT
+            / "code"
+            / "VIPER"
+            / "Eval"
+            / "combined_results_IEI.xlsx"
+        ),
+    )
+    parser.add_argument("--bootstrap-replicates", type=int, default=10_000)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    output_dir: Path = args.output_dir
+    white = output_dir / "white_background"
+    common = white / "common"
+    source_data = output_dir / "source_data"
+    qa_dir = output_dir / "qa"
+    for path in (common, source_data, qa_dir):
+        path.mkdir(parents=True, exist_ok=True)
+
+    iei_ranks = build_iei_rank_table(args.per_variant, args.s2)
+    ird_ranks = build_ird_rank_table(args.per_variant, args.ird_summary)
+    subsets = build_subset_table(args.s2)
+    counts = build_candidate_counts(
+        args.per_variant,
+        args.iei_results,
+        args.iei_ranges,
+        args.sample_map,
+        args.legacy_counts,
+        args.s2,
+    )
+
+    panel_prefixes = []
+    fig2a = common / "Fig2a_IEI_topk"
+    plot_topk_panel(
+        iei_ranks,
+        "IEI",
+        fig2a,
+        n_resamples=args.bootstrap_replicates,
+        seed=args.seed,
+    )
+    panel_prefixes.append(fig2a)
+
+    ird = common / "IRD_topk"
+    plot_topk_panel(
+        ird_ranks,
+        "IRD",
+        ird,
+        n_resamples=args.bootstrap_replicates,
+        seed=args.seed,
+    )
+    panel_prefixes.append(ird)
+
+    fig2e = common / "Fig2e_subsets_upset"
+    plot_upset_panel(subsets, fig2e)
+    panel_prefixes.append(fig2e)
+
+    panel_specs = {
+        "Fig2b_candidate_counts": None,
+        "Fig2c_CVID": "cvid_distinct_var",
+        "Fig2d_same_gene": "same_gene_het_pheno",
+        "FigS1a_same_variant": "same_var_het_pheno",
+        "FigS1b_compound_het": "comp_het",
+    }
+    for stats_mode in ("legacy", "patient_cluster"):
+        stats_dir = white / f"{stats_mode}_stats"
+        stats_dir.mkdir(parents=True, exist_ok=True)
+        for panel_name, subset_name in panel_specs.items():
+            prefix = stats_dir / panel_name
+            if subset_name is None:
+                plot_candidate_count_panel(
+                    counts,
+                    stats_mode,
+                    prefix,
+                    n_resamples=args.bootstrap_replicates,
+                    seed=args.seed,
+                )
+            else:
+                plot_subset_panel(
+                    iei_ranks,
+                    subsets,
+                    subset_name,
+                    stats_mode,
+                    prefix,
+                    n_resamples=args.bootstrap_replicates,
+                    seed=args.seed,
+                )
+            panel_prefixes.append(prefix)
+
+    for candidate in white.rglob("*"):
+        if not candidate.is_file():
+            continue
+        group = (
+            candidate.parent.parent.name
+            if candidate.parent.name == "qa"
+            else candidate.parent.name
+        )
+        if candidate.name.endswith(
+            (".source_data.csv", ".stats.csv")
+        ):
+            shutil.copy2(
+                candidate,
+                source_data / f"{group}_{candidate.name}",
+            )
+        if ".alignment." in candidate.name:
+            shutil.copy2(
+                candidate,
+                qa_dir / f"{group}_{candidate.name}",
+            )
+
+    panel_files = [
+        prefix.with_suffix(".pdf") for prefix in panel_prefixes
+    ]
+    manifest = build_manifest(
+        panel_files=panel_files,
+        input_paths=[
+            args.per_variant,
+            args.s2,
+            args.ird_summary,
+            args.iei_results,
+            args.iei_ranges,
+            args.sample_map,
+            args.legacy_counts,
+        ],
+        row_counts={"IEI": len(iei_ranks), "IRD": len(ird_ranks)},
+    )
+    (output_dir / "build_manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps(manifest, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

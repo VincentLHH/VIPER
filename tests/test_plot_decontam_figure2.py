@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 from scripts.plot_decontam_figure2 import (
     MODEL_COLORS,
     MODEL_ORDER,
+    build_manifest,
     build_candidate_counts,
     build_iei_rank_table,
     build_ird_rank_table,
@@ -285,3 +286,15 @@ def test_subset_panels_export_both_statistics(
             source[source["model"] == "VIPER-Decontam"]["adjusted_rank"] <= 10
         ).sum()
         assert vipr_top10 == top10_hits
+
+
+def test_build_manifest_records_panel_counts_and_inputs(tmp_path):
+    manifest = build_manifest(
+        panel_files=[Path("a.pdf"), Path("c_legacy.pdf"), Path("c_patient.pdf")],
+        input_paths=[PER_VARIANT, S2, IRD_SUMMARY],
+        row_counts={"IEI": 258, "IRD": 93},
+    )
+
+    assert manifest["panel_count"] == 3
+    assert manifest["row_counts"] == {"IEI": 258, "IRD": 93}
+    assert all("sha256" in item for item in manifest["inputs"])
