@@ -118,6 +118,44 @@ IEI model against all 258 published S2 ranks, and writes:
 `run_metadata.json` includes input hashes, seed, bootstrap settings, code
 revision, and non-standard-response warnings.
 
+## Prompt Ablation Test Sets
+
+To create a structured phenotype or database ablation test set without running
+inference, use `scripts/build_prompt_ablation_testsets.py`. The input may be one
+JSONL file per patient, as in `data/testset/testset-VIPER` or
+`data/testset/testset-IRD`.
+
+```bash
+PYTHONPATH=. python scripts/build_prompt_ablation_testsets.py \
+  --input-dir ../../data/testset/testset-VIPER \
+  --output-dir ../../data/testset-ablation/phenotype-removed \
+  --dataset IEI \
+  --mode phenotype-removed
+```
+
+Supported modes are:
+
+- `phenotype-removed`;
+- `phenotype-iei`;
+- `phenotype-generic`;
+- `phenotype-hpo`;
+- `phenotype-shuffled`;
+- `database-masked`.
+
+`phenotype-hpo` uses patient-level HPO terms from the current IEI S2 table or
+the IRD summary workbook. A custom `--hpo-map` with `sample_name` and
+`hpo_terms` columns may be supplied when required. `phenotype-shuffled`
+permutes one phenotype per patient file with a fixed seed and writes
+`patient_shuffle_map.tsv`. `database-masked` replaces ClinVar, HGMD, ACMG and
+database-assessment values with `Not assessed` while preserving all other
+annotation fields. The final assistant label payload is left unchanged because
+it is consumed as evaluation metadata rather than model-input evidence.
+
+For the present IEI directory, the 205 formally evaluated samples are HPO
+annotated; the additional 14 JSONL files are not in the IEI S2 cohort.
+`phenotype-hpo` therefore fails explicitly if an unmapped sample is included,
+rather than silently changing the evaluation denominator.
+
 ## Tests
 
 ```bash
