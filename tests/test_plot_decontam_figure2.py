@@ -4,9 +4,11 @@ import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
 
+import scripts.plot_decontam_figure2 as figure_module
 from scripts.plot_decontam_figure2 import (
     MODEL_COLORS,
     MODEL_ORDER,
+    _format_recall_label,
     build_manifest,
     build_candidate_counts,
     build_iei_rank_table,
@@ -19,6 +21,7 @@ from scripts.plot_decontam_figure2 import (
     plot_upset_panel,
     subset_rank_legacy_stats,
     subset_top10_patient_bootstrap,
+    _parser,
 )
 
 
@@ -37,8 +40,8 @@ PER_VARIANT = (
 S2 = (
     VIPER_ROOT
     / "revision"
-    / "1130"
-    / "Supplementary Tables-20261127.xlsx"
+    / "1209"
+    / "Supplementary Tables-20261209.xlsx"
 )
 IRD_SUMMARY = VIPER_ROOT / "data" / "IRD" / "summary-62S.xlsx"
 INFERENCE = (
@@ -141,7 +144,6 @@ def test_legacy_subset_statistics_return_one_row_per_model():
         "VIPER-Decontam",
         "Base",
         "GeneT",
-        "Xrare observed",
         "Xrare rank-augmented",
         "Exomiser",
         "PHIVE",
@@ -167,6 +169,39 @@ def test_patient_bootstrap_uses_shared_patient_draws():
     assert 0 <= vipr["ci_low"] <= vipr["ci_high"] <= 1
 
 
+def test_recall_labels_use_percentage_with_one_decimal():
+    assert _format_recall_label(143 / 156) == "91.7%"
+    assert _format_recall_label(1.0) == "100.0%"
+
+
+def test_legacy_subset_significance_is_placed_on_rank_axis(
+    tmp_path,
+    monkeypatch,
+):
+    ranks = build_iei_rank_table(PER_VARIANT, S2)
+    subsets = build_subset_table(S2)
+    captured = {}
+
+    def capture_axis(ax, *args, **kwargs):
+        captured["axis"] = ax
+
+    monkeypatch.setattr(
+        figure_module,
+        "_add_reference_significance_brackets",
+        capture_axis,
+    )
+
+    plot_subset_panel(
+        ranks,
+        subsets,
+        "cvid_distinct_var",
+        "legacy",
+        tmp_path / "cvid_legacy",
+    )
+
+    assert captured["axis"].get_ylabel() == "Adjusted rank"
+
+
 def test_style_contract_uses_white_background_and_editable_text():
     configure_style()
 
@@ -175,7 +210,17 @@ def test_style_contract_uses_white_background_and_editable_text():
     assert plt.rcParams["pdf.fonttype"] == 42
     assert plt.rcParams["svg.fonttype"] == "none"
     assert list(MODEL_ORDER)[-1] == "PhenIX"
+    assert "Xrare rank-augmented" in MODEL_ORDER
+    assert "Xrare observed" not in MODEL_ORDER
     assert "VIPER-Decontam" in MODEL_COLORS
+
+
+def test_parser_defaults_to_current_revision_and_figure_output():
+    args = _parser().parse_args([])
+
+    assert args.s2.name == "Supplementary Tables-20261209.xlsx"
+    assert args.s2.parent.name == "1209"
+    assert args.output_dir.name == "figure2_decontam_20261209_upper_rank_stats"
 
 
 def test_upset_panel_outputs_three_formats(tmp_path):
@@ -225,6 +270,10 @@ def test_topk_panel_exports_and_matches_expected_counts(
     assert source["total"].max() == rows
     assert source["patients"].max() == patients
     assert (vipr[1], vipr[5], vipr[10]) == (top1, top5, top10)
+    if dataset == "IEI":
+        xrare = source[source["model"] == "Xrare"]
+        assert set(xrare["rank_type"]) == {"rank_aug"}
+    assert "VIPER-Full" not in set(source["model"])
     assert (tmp_path / f"{dataset.lower()}_topk.pdf").exists()
 
 
@@ -247,7 +296,15 @@ def test_candidate_count_panel_exports_both_stat_modes(tmp_path):
             n_resamples=100,
         )
         assert (tmp_path / f"candidate_counts_{mode}.pdf").exists()
-        assert (tmp_path / f"candidate_counts_{mode}.stats.csv").exists()
+        stats_path = tmp_path / f"candidate_counts_{mode}.stats.csv"
+        source_path = tmp_path / f"candidate_counts_{mode}.source_data.csv"
+        assert stats_path.exists()
+        assert "VIPER-Full" not in set(
+            pd.read_csv(source_path)["model"]
+        )
+        assert "VIPER-Full" not in set(
+            pd.read_csv(stats_path)["model"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -286,6 +343,9 @@ def test_subset_panels_export_both_statistics(
             source[source["model"] == "VIPER-Decontam"]["adjusted_rank"] <= 10
         ).sum()
         assert vipr_top10 == top10_hits
+        assert set(source["model"]).isdisjoint({"VIPER-Full", "Xrare observed"})
+        if "Xrare rank-augmented" in set(ranks.columns):
+            assert "Xrare" in set(source["model"])
 
 
 def test_build_manifest_records_panel_counts_and_inputs(tmp_path):

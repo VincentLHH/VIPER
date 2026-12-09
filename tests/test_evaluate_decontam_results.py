@@ -27,6 +27,7 @@ from scripts.evaluate_decontam_results import (
     load_iei_sample_map,
     reconstruct_ird_sample_map,
 )
+from scripts.evaluate_decontam_results import _parser
 
 
 def test_parse_consequence_terms_supports_serialized_lists():
@@ -246,6 +247,15 @@ def test_old_iei_rank_audit_reproduces_all_258_ranks():
 
     assert result["matched_ranks"] == 258
     assert result["total_ranks"] == 258
+
+
+def test_parser_separates_current_benchmark_and_old_audit_workbooks():
+    args = _parser().parse_args([])
+
+    assert args.iei_s2.name == "Supplementary Tables-20261209.xlsx"
+    assert args.old_iei_s2.name == "Supplementary Tables-20261023.xlsx"
+    assert args.iei_s2.parent.name == "1209"
+    assert args.old_iei_s2.parent.name == "1027"
 
 
 def test_reconstruct_ird_sample_map_assigns_unique_case():

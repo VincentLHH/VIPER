@@ -45,8 +45,17 @@ MODEL_ORDER = (
     "VIPER-Decontam",
     "Base",
     "GeneT",
-    "Xrare observed",
     "Xrare rank-augmented",
+    "Exomiser",
+    "PHIVE",
+    "PhenIX",
+)
+
+MODEL_ORDER_IRD = (
+    "VIPER-Decontam",
+    "Base",
+    "GeneT",
+    "Xrare",
     "Exomiser",
     "PHIVE",
     "PhenIX",
@@ -70,6 +79,13 @@ SUBSET_LABELS = {
     "same_var_het_pheno": "Same variant, heterogeneous phenotype",
     "comp_het": "Compound heterozygote",
 }
+
+
+def display_model_name(model: str) -> str:
+    """Return the manuscript display label for an internal model key."""
+    if model in {"Xrare observed", "Xrare rank-augmented"}:
+        return "Xrare"
+    return model
 
 MODEL_COLUMNS_IEI = {
     "Base": 14,
@@ -287,16 +303,7 @@ def subset_rank_legacy_stats(
     reference: str = "VIPER-Decontam",
 ) -> pd.DataFrame:
     rows = _subset_rank_rows(rank_table, subset_table, subset_name)
-    models = [
-        "VIPER-Decontam",
-        "Base",
-        "GeneT",
-        "Xrare observed",
-        "Xrare rank-augmented",
-        "Exomiser",
-        "PHIVE",
-        "PhenIX",
-    ]
+    models = list(MODEL_ORDER)
     records = []
     for model in models:
         if model == reference:
@@ -325,7 +332,12 @@ def subset_rank_legacy_stats(
             }
         )
     result = pd.DataFrame(records)
-    result["p_bh"] = multipletests(result["p_raw"], method="fdr_bh")[1]
+    result["p_bh"] = 1.0
+    compared = result["model"] != reference
+    result.loc[compared, "p_bh"] = multipletests(
+        result.loc[compared, "p_raw"],
+        method="fdr_bh",
+    )[1]
     return result
 
 
@@ -339,16 +351,7 @@ def subset_top10_patient_bootstrap(
     seed: int = 42,
 ) -> pd.DataFrame:
     rows = _subset_rank_rows(rank_table, subset_table, subset_name)
-    models = [
-        "VIPER-Decontam",
-        "Base",
-        "GeneT",
-        "Xrare observed",
-        "Xrare rank-augmented",
-        "Exomiser",
-        "PHIVE",
-        "PhenIX",
-    ]
+    models = list(MODEL_ORDER)
     patients = sorted(rows["patient"].unique())
     patient_index = {patient: index for index, patient in enumerate(patients)}
     patient_counts = np.zeros((len(patients), len(rows)), dtype=np.int16)
@@ -406,6 +409,56 @@ def configure_style() -> None:
     )
 
 
+def _significance_symbol(p_value: float) -> str:
+    if p_value < 0.001:
+        return "***"
+    if p_value < 0.01:
+        return "**"
+    if p_value < 0.05:
+        return "*"
+    return "ns"
+
+
+def _format_recall_label(value: float) -> str:
+    """Format a Top-10 recall proportion as a compact percentage label."""
+    return f"{float(value) * 100:.1f}%"
+
+
+def _add_reference_significance_brackets(
+    ax: plt.Axes,
+    reference_x: float,
+    comparisons: list[tuple[float, float]],
+    *,
+    y_start: float = 1.02,
+    y_step: float = 0.065,
+) -> None:
+    """Draw pairwise brackets from one reference bar to each comparator."""
+    top = y_start
+    for offset, (comparator_x, _) in enumerate(comparisons):
+        y = y_start + offset * y_step
+        tick = y_step * 0.28
+        ax.plot(
+            [reference_x, reference_x, comparator_x, comparator_x],
+            [y - tick, y, y, y - tick],
+            color="#202020",
+            linewidth=0.65,
+            clip_on=False,
+        )
+        top = max(top, y)
+    for offset, (comparator_x, p_value) in enumerate(comparisons):
+        bracket_y = y_start + offset * y_step
+        ax.text(
+            (reference_x + comparator_x) / 2,
+            bracket_y + y_step * 0.18,
+            _significance_symbol(p_value),
+            ha="center",
+            va="bottom",
+            fontsize=5.0,
+            color="#202020",
+        )
+    ax.set_ylim(0, max(ax.get_ylim()[1], top + y_step * 1.05))
+
+
 def _audit_alignment(
     fig: plt.Figure,
     output_prefix: Path,
@@ -456,6 +509,12 @@ def export_panel(
         output_prefix.with_suffix(".png"),
         dpi=300,
         bbox_inches="tight",
+    )
+    fig.savefig(
+        output_prefix.with_suffix(".tiff"),
+        dpi=600,
+        bbox_inches="tight",
+        pil_kwargs={"compression": "tiff_lzw"},
     )
     plt.close(fig)
 
@@ -602,15 +661,7 @@ def plot_upset_panel(
 def _topk_models(rank_table: pd.DataFrame, dataset: str) -> list[str]:
     if dataset == "IEI":
         return list(MODEL_ORDER)
-    return [
-        "VIPER-Decontam",
-        "Base",
-        "GeneT",
-        "Xrare",
-        "Exomiser",
-        "PHIVE",
-        "PhenIX",
-    ]
+    return list(MODEL_ORDER_IRD)
 
 
 def _bootstrap_topk(
@@ -668,11 +719,7 @@ def plot_topk_panel(
             )
         else:
             intervals = np.column_stack([recalls, recalls])
-        display_name = (
-            "Xrare"
-            if dataset == "IRD" and model == "Xrare observed"
-            else model
-        )
+        display_name = display_model_name(model)
         curves[display_name] = (recalls, intervals, model)
         for k in range(1, 101):
             source_rows.append(
@@ -680,6 +727,13 @@ def plot_topk_panel(
                     "dataset": dataset,
                     "k": k,
                     "model": display_name,
+                    "rank_type": (
+                        "rank_aug"
+                        if model == "Xrare rank-augmented"
+                        else "observed"
+                        if model == "Xrare observed"
+                        else ""
+                    ),
                     "hits": int(hits[k - 1]),
                     "total": len(rank_table),
                     "patients": len(patients),
@@ -737,15 +791,11 @@ def _candidate_statistics(
     counts: pd.DataFrame,
     *,
     reference: str,
+    models: list[str],
     mode: str,
     n_resamples: int,
     seed: int,
 ) -> pd.DataFrame:
-    models = [
-        model
-        for model in counts.columns
-        if model != "patient" and model != reference
-    ]
     if mode == "legacy":
         records = []
         for model in models:
@@ -810,7 +860,6 @@ def plot_candidate_count_panel(
     reference = "VIPER-Decontam"
     models = [
         "VIPER-Decontam",
-        "VIPER-Full",
         "GeneT",
         "Xrare",
         "Exomiser",
@@ -840,6 +889,7 @@ def plot_candidate_count_panel(
     stats_table = _candidate_statistics(
         counts,
         reference=reference,
+        models=models[1:],
         mode=stats_mode,
         n_resamples=n_resamples,
         seed=seed,
@@ -900,7 +950,6 @@ def plot_candidate_count_panel(
     ax.set_xticks(np.arange(1, len(models) + 1))
     candidate_labels = {
         "VIPER-Decontam": "VIPER\nDecontam",
-        "VIPER-Full": "VIPER\nFull",
         "GeneT": "GeneT",
         "Xrare": "Xrare",
         "Exomiser": "Exomiser",
@@ -917,7 +966,7 @@ def plot_candidate_count_panel(
     ticks = [0, 1, 10, 100, 1000, 10000, 100000]
     ax.set_yticks(np.log1p(ticks))
     ax.set_yticklabels([str(value) for value in ticks])
-    source = counts.melt(
+    source = counts[["patient", *models]].melt(
         id_vars="patient",
         var_name="model",
         value_name="count",
@@ -974,8 +1023,7 @@ def plot_subset_panel(
         "VIPER-Decontam": "VIPER\nDecontam",
         "Base": "Base",
         "GeneT": "GeneT",
-        "Xrare observed": "Xrare\nobs.",
-        "Xrare rank-augmented": "Xrare\naug.",
+        "Xrare rank-augmented": "Xrare",
         "Exomiser": "Exomiser",
         "PHIVE": "PHIVE",
         "PhenIX": "PhenIX",
@@ -1015,19 +1063,47 @@ def plot_subset_panel(
     ax_rank.set_ylabel("Adjusted rank")
     ax_rank.set_ylim(0, upper * 1.03)
     ax_rank.tick_params(axis="x", bottom=False, labelbottom=False)
-    ax_rank.set_title(SUBSET_LABELS[subset_name], loc="left", fontsize=8)
+    ax_rank.set_title(
+        SUBSET_LABELS[subset_name],
+        loc="left",
+        fontsize=8,
+        pad=8,
+    )
 
     x_positions = np.arange(1, len(models) + 1)
     bar_values = np.array([estimates[model] for model in models], dtype=float)
     ax_top10.bar(
         x_positions,
         bar_values,
-        color=[MODEL_COLORS[model] for model in models],
+        color=[
+            MODEL_COLORS["Xrare observed"]
+            if model == "Xrare rank-augmented"
+            else MODEL_COLORS[model]
+            for model in models
+        ],
         width=0.62,
         alpha=0.85,
     )
-    ax_top10.set_ylim(0, 1.20)
-    ax_top10.set_ylabel("Top-10 recall")
+    label_y = bar_values.copy()
+    if stats_mode == "patient_cluster":
+        label_y = np.maximum(
+            label_y,
+            np.array([intervals.loc[m, "ci_high"] for m in models], dtype=float),
+        )
+    for x_position, value, y_position in zip(
+        x_positions, bar_values, label_y, strict=True
+    ):
+        ax_top10.text(
+            x_position,
+            y_position + 0.03,
+            _format_recall_label(value),
+            ha="center",
+            va="bottom",
+            fontsize=5.2,
+            color="#202020",
+        )
+    ax_top10.set_ylim(0, 1.14)
+    ax_top10.set_ylabel("Variant-level Top-10 recall")
     ax_top10.set_xticks(x_positions)
     ax_top10.set_xticklabels(
         [display_names[model] for model in models],
@@ -1038,25 +1114,19 @@ def plot_subset_panel(
     ax_top10.set_xlim(0.4, len(models) + 0.6)
     if stats_mode == "legacy":
         stats_indexed = statistics.set_index("model")
-        for index, model in enumerate(models):
-            p_value = float(stats_indexed.loc[model, "p_bh"])
-            symbol = (
-                "***"
-                if p_value < 0.001
-                else "**"
-                if p_value < 0.01
-                else "*"
-                if p_value < 0.05
-                else "ns"
-            )
-            ax_top10.text(
-                x_positions[index],
-                1.08,
-                symbol,
-                ha="center",
-                va="bottom",
-                fontsize=6,
-            )
+        reference_x = x_positions[models.index("VIPER-Decontam")]
+        comparisons = [
+            (float(x_positions[index]), float(stats_indexed.loc[model, "p_bh"]))
+            for index, model in enumerate(models)
+            if model != "VIPER-Decontam"
+        ]
+        _add_reference_significance_brackets(
+            ax_rank,
+            float(reference_x),
+            comparisons,
+            y_start=upper * 1.04,
+            y_step=upper * 0.10,
+        )
     else:
         yerr = np.array(
             [
@@ -1080,7 +1150,14 @@ def plot_subset_panel(
             source_rows.append(
                 {
                     "subset": subset_name,
-                    "model": model,
+                    "model": display_model_name(model),
+                    "rank_type": (
+                        "rank_aug"
+                        if model == "Xrare rank-augmented"
+                        else "observed"
+                        if model == "Xrare observed"
+                        else ""
+                    ),
                     "patient": row[0],
                     "cpra": row[1],
                     "adjusted_rank": row[2],
@@ -1090,11 +1167,15 @@ def plot_subset_panel(
         output_prefix.with_name(output_prefix.name + ".source_data.csv"),
         index=False,
     )
-    statistics.to_csv(
+    statistics_out = statistics.copy()
+    statistics_out["display_model"] = statistics_out["model"].map(
+        display_model_name
+    )
+    statistics_out.to_csv(
         output_prefix.with_name(output_prefix.name + ".stats.csv"),
         index=False,
     )
-    fig.subplots_adjust(left=0.16, right=0.98, bottom=0.25, top=0.97)
+    fig.subplots_adjust(left=0.16, right=0.98, bottom=0.36, top=0.97)
     export_panel(
         fig,
         output_prefix,
@@ -1137,7 +1218,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=VIPER_ROOT / "audit" / "figure2_decontam_20261201",
+        default=(
+            VIPER_ROOT
+            / "audit"
+            / "figure2_decontam_20261209_upper_rank_stats"
+        ),
     )
     parser.add_argument(
         "--per-variant",
@@ -1155,8 +1240,8 @@ def _parser() -> argparse.ArgumentParser:
         default=(
             VIPER_ROOT
             / "revision"
-            / "1130"
-            / "Supplementary Tables-20261127.xlsx"
+            / "1209"
+            / "Supplementary Tables-20261209.xlsx"
         ),
     )
     parser.add_argument(
@@ -1204,6 +1289,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--bootstrap-replicates", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--stats-mode",
+        choices=("legacy", "patient_cluster", "both"),
+        default="both",
+        help="Generate legacy statistics, patient-cluster statistics, or both.",
+    )
     return parser
 
 
@@ -1261,7 +1352,12 @@ def main(argv: list[str] | None = None) -> int:
         "FigS1a_same_variant": "same_var_het_pheno",
         "FigS1b_compound_het": "comp_het",
     }
-    for stats_mode in ("legacy", "patient_cluster"):
+    stats_modes = (
+        ("legacy", "patient_cluster")
+        if args.stats_mode == "both"
+        else (args.stats_mode,)
+    )
+    for stats_mode in stats_modes:
         stats_dir = white / f"{stats_mode}_stats"
         stats_dir.mkdir(parents=True, exist_ok=True)
         for panel_name, subset_name in panel_specs.items():

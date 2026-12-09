@@ -12,10 +12,10 @@ OMIM disease context in a supervised fine-tuned Qwen3-1.7B model.
 
 The accompanying study evaluates VIPER retrospectively in an inborn errors of
 immunity (IEI) cohort and an inherited retinal disease (IRD) panel cohort. In
-the evaluated cohorts, VIPER achieved 92.64% variant-level Top-10 recall in IEI
-and 98.92% in an IRD panel in which all test genes were represented in
-training. These results are research findings and do not constitute clinical
-validation or a diagnostic claim.
+the leakage-sensitive benchmarks, VIPER-Decontam achieved 93.41% variant-level
+Top-10 recall in IEI and 100% in an IRD panel in which all test genes were
+represented in training. These results are research findings and do not
+constitute clinical validation or a diagnostic claim.
 
 ## Environment Setup
 
@@ -101,7 +101,7 @@ Evaluate IEI and IRD decontaminated-model inference outputs:
 
 ```bash
 PYTHONPATH=. python scripts/evaluate_decontam_results.py \
-  --output-dir ../../audit/decontam_evaluation_20261130
+  --output-dir ../../audit/decontam_evaluation_20261209
 ```
 
 The evaluation script applies the dataset-specific consequence filters before

@@ -1021,7 +1021,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=VIPER_ROOT / "audit" / "decontam_evaluation_20261130",
+        default=VIPER_ROOT / "audit" / "decontam_evaluation_20261209",
     )
     parser.add_argument(
         "--iei-results",
@@ -1056,9 +1056,20 @@ def _parser() -> argparse.ArgumentParser:
         default=(
             VIPER_ROOT
             / "revision"
+            / "1209"
+            / "Supplementary Tables-20261209.xlsx"
+        ),
+    )
+    parser.add_argument(
+        "--old-iei-s2",
+        type=Path,
+        default=(
+            VIPER_ROOT
+            / "revision"
             / "1027"
             / "Supplementary Tables-20261023.xlsx"
         ),
+        help="Historical S2 workbook used only for the old-VIPER rank audit.",
     )
     parser.add_argument(
         "--ird-results",
@@ -1128,7 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run the complete decontaminated-model evaluation."""
     args = _parser().parse_args(argv)
 
-    audit = audit_old_iei_ranks(args.old_iei_metadata, args.iei_s2)
+    audit = audit_old_iei_ranks(args.old_iei_metadata, args.old_iei_s2)
     if audit["matched_ranks"] != audit["total_ranks"]:
         first_mismatch = audit["mismatches"][0]
         raise ValueError(
@@ -1272,6 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
         args.iei_ranges,
         args.iei_sample_map,
         args.iei_s2,
+        args.old_iei_s2,
         args.ird_results,
         args.ird_ranges,
         args.ird_summary,
